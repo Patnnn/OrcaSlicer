@@ -344,6 +344,16 @@ bool pathtrace_shaders_built()
                        [](const GLShaderProgram* s) { return s != nullptr && !s->is_building() && s->get_id() != 0; });
 }
 
+// The progressive passes dispatch the image in square tiles of this many pixels on each side.
+constexpr uint32_t PT_TILE_SIZE = 128u;
+static_assert(PT_TILE_SIZE % 8u == 0u && PT_TILE_SIZE % 4u == 0u);
+
+// One side of the image of the progressive passes, at a share of the full render size.
+uint32_t progressive_extent(uint32_t full, float scale)
+{
+    return std::clamp(uint32_t(std::lround(float(full) * scale)), 1u, full);
+}
+
 void close_shader_notification(NotificationType type)
 {
     if (NotificationManager* notifications = wxGetApp().plater() != nullptr ? wxGetApp().plater()->get_notification_manager() : nullptr) {
@@ -586,18 +596,22 @@ void PathTraceRenderer::reset_accumulation()
 {
     m_gpu_samples = 0;
     m_tile_cursor = 0;
+    // The full resolution display image no longer shows this view.
+    m_gpu_display_size = {0, 0};
 }
 
 void PathTraceRenderer::render_fps_overlay(ImGuiWrapper& imgui) const
 {
     if (m_gpu_display_image != 0) {
         const uint32_t display_spp = (m_gpu_samples <= 1) ? m_gpu_samples : (m_gpu_samples - 1);
+        // The resolution of the progressive passes, where they render below the full render size.
+        const std::string scale = m_progressive_scale < 1.0f ? ", " + std::to_string(int(std::lround(m_progressive_scale * 100.0f))) + "%" : "";
         if (m_gpu_samples >= m_max_samples + 1u) {
-            imgui.text(std::string("PT: GPU [Converged: ") + std::to_string(m_max_samples) + " spp]");
+            imgui.text(std::string("PT: GPU [Converged: ") + std::to_string(m_max_samples) + " spp" + scale + "]");
         } else if (m_is_interactive) {
             imgui.text(std::string("PT: GPU [Interactive: 1 spp]"));
         } else {
-            imgui.text(std::string("PT: GPU [") + std::to_string(display_spp) + " / " + std::to_string(m_max_samples) + " spp]");
+            imgui.text(std::string("PT: GPU [") + std::to_string(display_spp) + " / " + std::to_string(m_max_samples) + " spp" + scale + "]");
         }
         if (!m_gpu_dispatch_full_res_ms.empty() || !m_gpu_dispatch_interactive_ms.empty()) {
             char time_buf[128];
@@ -1354,11 +1368,12 @@ void PathTraceRenderer::update_instances_and_tlas(size_t transform_signature)
 
 void PathTraceRenderer::render_composite(const std::function<void()>& draw_under)
 {
-    // The interactive image stays on screen until the first full resolution sample is complete.
-    const bool show_interactive = m_gpu_samples < 2 && m_gpu_interactive_size[0] > 0;
+    // The interactive image stays on screen until the first full resolution sample is complete. One
+    // started again at another scale keeps the image of the last.
+    const bool show_interactive = m_gpu_display_size[0] == 0 && m_gpu_interactive_size[0] > 0;
     const unsigned int color_tex = show_interactive ? m_gpu_interactive_display_image : m_gpu_display_image;
     const unsigned int bed_tex = show_interactive ? m_gpu_interactive_trans_display_image : m_gpu_trans_display_image;
-    const std::array<unsigned int, 2>& size = show_interactive ? m_gpu_interactive_size : m_gpu_image_size;
+    const std::array<unsigned int, 2>& size = show_interactive ? m_gpu_interactive_size : m_gpu_display_size;
     const float u = float(size[0]) / float(std::max(1u, m_gpu_image_size[0]));
     const float v = float(size[1]) / float(std::max(1u, m_gpu_image_size[1]));
 
@@ -1454,10 +1469,13 @@ void PathTraceRenderer::resolve_image(GLShaderProgram& shader, bool interactive,
 PathTraceRenderer::QualitySettings PathTraceRenderer::quality_settings() const
 {
     std::string pt_quality = "medium";
+    float resolution_scale = 0.0f;
     if (const AppConfig* cfg = wxGetApp().app_config) {
         const std::string q = cfg->get(SETTING_OPENGL_PATHTRACE_QUALITY);
         if (!q.empty())
             pt_quality = q;
+        const std::string resolution = cfg->get(SETTING_OPENGL_PATHTRACE_RESOLUTION);
+        resolution_scale = resolution == "100" ? 1.0f : resolution == "75" ? 0.75f : resolution == "50" ? 0.5f : 0.0f;
     }
 
     uint32_t cfg_max_samples = 128u;
@@ -1472,6 +1490,9 @@ PathTraceRenderer::QualitySettings PathTraceRenderer::quality_settings() const
     float min_orbit_scale = 0.18f;
     float max_orbit_scale = 0.65f;
     float adaptive_error = 2.0f;
+    // Measured on an RTX 4090 in a dense toolpath view, a sample at the full render size took 18 ms on
+    // Medium and 150 ms on High with light through filament layers.
+    float auto_sample_ms = 60.0f;
 
     if (pt_quality == "low") {
         cfg_max_samples = 64u;
@@ -1483,6 +1504,7 @@ PathTraceRenderer::QualitySettings PathTraceRenderer::quality_settings() const
         min_orbit_scale = 0.15f;
         max_orbit_scale = 0.50f;
         adaptive_error = 4.0f;
+        auto_sample_ms = 40.0f;
     } else if (pt_quality == "high") {
         cfg_max_samples = 256u;
         cfg_bounces = 2;
@@ -1493,13 +1515,14 @@ PathTraceRenderer::QualitySettings PathTraceRenderer::quality_settings() const
         min_orbit_scale = 0.20f;
         max_orbit_scale = 0.75f;
         adaptive_error = 1.0f;
+        auto_sample_ms = 120.0f;
     } else if (m_canvas.m_canvas_type == GLCanvas3D::ECanvasType::CanvasPreview) {
         // Bounce rays start inside dense toolpaths and run incoherent, at several times the cost of
         // camera rays: on Medium the second bounce took a third of a toolpath sample, for half a
         // percent of its brightness. High keeps it.
         cfg_bounces = 1;
     }
-    return { cfg_max_samples, cfg_bounces, max_trans_bounces, shadow_max_hits, quality_preset, tile_budget_ms, min_orbit_scale, max_orbit_scale, adaptive_error };
+    return { cfg_max_samples, cfg_bounces, max_trans_bounces, shadow_max_hits, quality_preset, tile_budget_ms, min_orbit_scale, max_orbit_scale, adaptive_error, resolution_scale, auto_sample_ms };
 }
 
 // A scene this GPU cannot hold leaves an empty one at its signature: the rasterizer stands in until
@@ -1697,6 +1720,27 @@ void PathTraceRenderer::read_back_gpu_times(int write_query_idx, int read_query_
         }
         m_gpu_timer_query_in_flight[slot] = false;
     }
+}
+
+bool PathTraceRenderer::choose_progressive_scale(uint32_t full_width, uint32_t full_height, float target_sample_ms)
+{
+    // A sample at the full render size that takes the GPU longer than the target leaves the image noisy
+    // for long on a slower GPU. The GPU time of a sample follows its pixel count, so the scale that meets
+    // it follows from the time per tile, down to half the size on each side, below which the image turns
+    // visibly soft.
+    constexpr float min_scale = 0.5f;
+    if (m_progressive_scale_chosen || m_gpu_ms_per_tile <= 0.0f)
+        return false;
+    m_progressive_scale_chosen = true;
+    const float full_sample_ms = m_gpu_ms_per_tile * float(full_width) * float(full_height) / float(PT_TILE_SIZE * PT_TILE_SIZE);
+    const float ideal = std::clamp(std::sqrt(target_sample_ms / std::max(full_sample_ms, 1e-3f)), min_scale, 1.0f);
+    // In steps of 5%, and only on a clear change: a scale that changed from one camera position to the
+    // next would change the sharpness of the image with it.
+    const float stepped = std::floor(ideal * 20.0f + 1e-3f) / 20.0f;
+    if (stepped > m_progressive_scale - 0.075f && stepped < m_progressive_scale + 0.125f)
+        return false;
+    m_progressive_scale = stepped;
+    return true;
 }
 
 bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_size, const std::function<void()>& draw_under)
@@ -1965,6 +2009,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     const bool glossy_toolpaths = wxGetApp().app_config == nullptr || wxGetApp().app_config->get_bool(SETTING_OPENGL_REALISTIC_GLOSS);
     combine(size_t(quality.cfg_bounces));
     combine(size_t(quality.quality_preset));
+    combine(quality.resolution_scale);
     combine(size_t(m_canvas._shadow_mode()));
     combine(size_t(glossy_toolpaths));
     const auto colors_by_filament = [](libvgcode::EViewType type) {
@@ -2059,6 +2104,11 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             m_last_change_time = now_tp;
         m_requested_signature = signature;
         reset_accumulation();
+        // A fixed scale applies at once. The automatic one keeps the last choice, as the next view
+        // usually costs about the same, and is checked again on the first tiles.
+        m_progressive_scale_chosen = quality.resolution_scale > 0.0f;
+        if (m_progressive_scale_chosen)
+            m_progressive_scale = quality.resolution_scale;
     }
     const bool recent_change = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - m_last_change_time).count() < 150;
     const bool interactive = m_canvas.m_camera_movement || m_canvas.m_mouse.dragging || m_canvas.m_gizmos.is_dragging() || recent_change;
@@ -2139,8 +2189,23 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_gpu_normal_buffer));
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_gpu_tlas_buffer));
 
-        const uint32_t render_width = interactive_pass ? interactive_width : full_width;
-        const uint32_t render_height = interactive_pass ? interactive_height : full_height;
+        if (m_gpu_timer_queries[0] == 0) {
+            glsafe(::glGenQueries(GLsizei(m_gpu_timer_queries.size()), m_gpu_timer_queries.data()));
+            m_gpu_timer_query_in_flight[0] = false;
+            m_gpu_timer_query_in_flight[1] = false;
+        }
+
+        const int read_query_idx = 1 - m_gpu_timer_query_idx;
+        const int write_query_idx = m_gpu_timer_query_idx;
+        read_back_gpu_times(write_query_idx, read_query_idx, full_width, quality.min_orbit_scale, quality.max_orbit_scale, quality.tile_budget_ms);
+        // A new automatic scale starts the first sample again, before its tiles mix two sizes.
+        if (!interactive_pass && choose_progressive_scale(full_width, full_height, quality.auto_sample_ms)) {
+            m_gpu_samples = 1;
+            m_tile_cursor = 0;
+        }
+
+        const uint32_t render_width = interactive_pass ? interactive_width : progressive_extent(full_width, m_progressive_scale);
+        const uint32_t render_height = interactive_pass ? interactive_height : progressive_extent(full_height, m_progressive_scale);
         const Vec3f camera_right = camera.right.normalized();
         const Vec3f camera_up = camera.up.normalized();
         const Vec3f camera_forward = camera.forward.normalized();
@@ -2193,22 +2258,8 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         compute_shader->set_uniform("adaptive_error", quality.adaptive_error);
         compute_shader->set_uniform("adaptive_min_samples", int(quality.cfg_max_samples / 8u));
 
-        if (m_gpu_timer_queries[0] == 0) {
-            glsafe(::glGenQueries(GLsizei(m_gpu_timer_queries.size()), m_gpu_timer_queries.data()));
-            m_gpu_timer_query_in_flight[0] = false;
-            m_gpu_timer_query_in_flight[1] = false;
-        }
-
-        const int read_query_idx = 1 - m_gpu_timer_query_idx;
-        const int write_query_idx = m_gpu_timer_query_idx;
-        read_back_gpu_times(write_query_idx, read_query_idx, full_width, quality.min_orbit_scale, quality.max_orbit_scale, quality.tile_budget_ms);
-
         m_gpu_timer_is_interactive[write_query_idx] = interactive_pass;
         m_gpu_timer_res[write_query_idx] = {render_width, render_height};
-
-        constexpr uint32_t PT_TILE_SIZE = 128u;
-        static_assert(PT_TILE_SIZE % 8u == 0u && PT_TILE_SIZE % 4u == 0u);
-
         if (interactive_pass) {
             // Reproject the previous interactive frame, unless the scene changed since.
             const bool use_history = m_history.valid && m_history.scene_signature == history_signature;
@@ -2348,8 +2399,10 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     if (resolve_interactive)
         // Blended with its history, an interactive frame holds a few samples per pixel.
         resolve_image(*denoise_shader, true, interactive_width, interactive_height, interactive_history ? 4u : 1u);
-    else if (resolve_full)
-        resolve_image(*denoise_shader, false, full_width, full_height, m_gpu_samples - 1u);
+    else if (resolve_full) {
+        m_gpu_display_size = {progressive_extent(full_width, m_progressive_scale), progressive_extent(full_height, m_progressive_scale)};
+        resolve_image(*denoise_shader, false, m_gpu_display_size[0], m_gpu_display_size[1], m_gpu_samples - 1u);
+    }
     m_canvas.m_frame_profiler.mark("pt denoise");
 
     if (m_gpu_samples < target_max_samples) {
