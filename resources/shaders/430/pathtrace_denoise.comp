@@ -45,6 +45,11 @@ uniform float strength;
 uniform float luminance_sigma;
 
 const float CLASS_OPAQUE = 2.0 / 3.0;
+// Sharpness of the normal edge stop, as a power of the cosine between two normals: with few samples
+// it is soft, and it hardens to its full sharpness by NORMAL_STOP_SAMPLES, see main().
+const float NORMAL_POWER_FEW = 2.0;
+const float NORMAL_POWER = 32.0;
+const float NORMAL_STOP_SAMPLES = 16.0;
 
 float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
@@ -159,6 +164,13 @@ void main()
         float bed_weight = 0.0;
         float variance_sum = 0.0;
         float color_sigma = use_variance ? 4.0 * sqrt(variance_p) + 1e-4 : luminance_sigma;
+        // The layers of a print in Preview are a few pixels high, and the normals of their beads turn
+        // across each: a sharp normal stop keeps a pixel from its neighbors above and below, and with few
+        // samples their noise stays. Softer at first, it lets the variance guided luminance stop decide
+        // what is noise; the layers return sharp as the samples, and the stop, grow.
+        float samples_p = texelFetch(bed_accumulation_tex, p, 0).a;
+        float normal_power = use_variance ? mix(NORMAL_POWER_FEW, NORMAL_POWER, clamp((samples_p - 1.0) / (NORMAL_STOP_SAMPLES - 1.0), 0.0, 1.0))
+                                          : NORMAL_POWER;
         float depth_scale = 0.02 * float(step_size) * nd_p.w + 1e-3;
         for (int dy = -2; dy <= 2; ++dy) {
             for (int dx = -2; dx <= 2; ++dx) {
@@ -174,7 +186,7 @@ void main()
                 vec4 color_q = load_color(q, alb_q, bed_q, variance_q);
 
                 float w = kernel[abs(dx)] * kernel[abs(dy)];
-                w *= pow(max(0.0, dot(nd_p.xyz, nd_q.xyz)), 32.0) + (dot(nd_p.xyz, nd_p.xyz) < 0.25 ? 1.0 : 0.0);
+                w *= pow(max(0.0, dot(nd_p.xyz, nd_q.xyz)), normal_power) + (dot(nd_p.xyz, nd_p.xyz) < 0.25 ? 1.0 : 0.0);
                 w *= exp(-abs(nd_p.w - nd_q.w) / depth_scale);
                 vec3 d_alb = alb_p.rgb - alb_q.rgb;
                 w *= exp(-dot(d_alb, d_alb) * 30.0);
