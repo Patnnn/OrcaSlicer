@@ -2204,7 +2204,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         m_gpu_timer_res[write_query_idx] = {render_width, render_height};
 
         constexpr uint32_t PT_TILE_SIZE = 128u;
-        static_assert(PT_TILE_SIZE % 8u == 0u);
+        static_assert(PT_TILE_SIZE % 8u == 0u && PT_TILE_SIZE % 4u == 0u);
 
         if (interactive_pass) {
             // Reproject the previous interactive frame, unless the scene changed since.
@@ -2239,7 +2239,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             glsafe(::glQueryCounter(m_gpu_timer_queries[2 * write_query_idx], GL_TIMESTAMP));
 
             const GLuint groups_x = (render_width + 7u) / 8u;
-            const GLuint groups_y = (render_height + 7u) / 8u;
+            const GLuint groups_y = (render_height + 3u) / 4u;
             glsafe(::glDispatchCompute(groups_x, groups_y, 1));
             glsafe(::glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT));
 
@@ -2303,7 +2303,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
                 // All tiles of the frame go in one dispatch; work group z computes its tile from the schedule.
                 compute_shader->set_uniform("tile_schedule",
                     std::array<int, 4>{int(m_tile_cursor), int(stride), int(total_tiles), int(tiles_x)});
-                glsafe(::glDispatchCompute(PT_TILE_SIZE / 8u, PT_TILE_SIZE / 8u, count));
+                glsafe(::glDispatchCompute(PT_TILE_SIZE / 8u, PT_TILE_SIZE / 4u, count));
                 m_tile_cursor += count;
             }
 
