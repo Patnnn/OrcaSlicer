@@ -1493,10 +1493,11 @@ PathTraceRenderer::QualitySettings PathTraceRenderer::quality_settings() const
         min_orbit_scale = 0.20f;
         max_orbit_scale = 0.75f;
         adaptive_error = 1.0f;
-    } else if (m_canvas.m_canvas_type == GLCanvas3D::ECanvasType::CanvasPreview) {
+    } else {
         // Bounce rays start inside dense toolpaths and run incoherent, at several times the cost of
         // camera rays: on Medium the second bounce took a third of a toolpath sample, for half a
-        // percent of its brightness. High keeps it.
+        // percent of its brightness. In Prepare it took a quarter of a sample of a Benchy filling the
+        // view, for 0.7 steps of 8 bit sRGB on average. High keeps it.
         cfg_bounces = 1;
     }
     return { cfg_max_samples, cfg_bounces, max_trans_bounces, shadow_max_hits, quality_preset, tile_budget_ms, min_orbit_scale, max_orbit_scale, adaptive_error };
