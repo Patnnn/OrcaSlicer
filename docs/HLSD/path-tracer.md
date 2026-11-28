@@ -8,7 +8,7 @@ It needs compute shaders and shader storage buffers, so OpenGL 4.3 (`PathTraceRe
 
 Quality and performance are controlled by a single preference (`SETTING_OPENGL_PATHTRACE_QUALITY`) with three presets:
 - **Low:** 64 max samples, 1 indirect bounce, 4 max transmission bounces, 4 shadow hits, 8.0 ms tile budget, 15–50% dynamic orbit resolution, no subsurface scattering.
-- **Medium (Default):** 128 max samples, 2 indirect bounces (1 in Preview, where bounce rays start inside dense toolpaths, run incoherent and cost several times a camera ray, while the second bounce adds about half a percent of brightness), 8 max transmission bounces, 8 shadow hits, 10.0 ms tile budget, 18–65% dynamic orbit resolution, lateral diffusion and thin-wall backlight.
+- **Medium (Default):** 128 max samples, 1 indirect bounce (in Preview bounce rays start inside dense toolpaths, run incoherent and cost several times a camera ray, while the second bounce adds about half a percent of brightness; in Prepare it took a quarter of the time of a sample and changed the image by 0.7 steps of 8 bit sRGB on average), 8 max transmission bounces, 8 shadow hits, 10.0 ms tile budget, 18–65% dynamic orbit resolution, lateral diffusion and thin-wall backlight.
 - **High:** 256 max samples, 2 indirect bounces, 12 max transmission bounces, 8 shadow hits, 12.0 ms tile budget, 20–75% dynamic orbit resolution, lateral diffusion and thin-wall backlight.
 
 ## Views of the rasterizer
