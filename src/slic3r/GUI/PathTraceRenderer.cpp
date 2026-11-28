@@ -2204,6 +2204,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         m_gpu_timer_res[write_query_idx] = {render_width, render_height};
 
         constexpr uint32_t PT_TILE_SIZE = 128u;
+        static_assert(PT_TILE_SIZE % 8u == 0u);
 
         if (interactive_pass) {
             // Reproject the previous interactive frame, unless the scene changed since.
@@ -2232,8 +2233,6 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             glsafe(::glActiveTexture(GL_TEXTURE0));
 
             compute_shader->set_uniform("is_interactive_pass", true);
-            compute_shader->set_uniform("tile_offset", std::array<int, 2>{0, 0});
-            compute_shader->set_uniform("tile_size", std::array<int, 2>{int(render_width), int(render_height)});
             compute_shader->set_uniform("sample_start", 0);
             compute_shader->set_uniform("sample_count", 1);
 
@@ -2297,19 +2296,15 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
 
             glsafe(::glQueryCounter(m_gpu_timer_queries[2 * write_query_idx], GL_TIMESTAMP));
 
-            uint32_t count = 0;
-            for (; count < m_tiles_per_frame && m_tile_cursor < total_tiles; ++count, ++m_tile_cursor) {
-                const uint32_t tile_idx = (m_tile_cursor * stride) % total_tiles;
-                const uint32_t tx = tile_idx % tiles_x;
-                const uint32_t ty = tile_idx / tiles_x;
-                const uint32_t ox = tx * PT_TILE_SIZE;
-                const uint32_t oy = ty * PT_TILE_SIZE;
-                const uint32_t tw = std::min(PT_TILE_SIZE, render_width - ox);
-                const uint32_t th = std::min(PT_TILE_SIZE, render_height - oy);
-
-                compute_shader->set_uniform("tile_offset", std::array<int, 2>{int(ox), int(oy)});
-                compute_shader->set_uniform("tile_size", std::array<int, 2>{int(tw), int(th)});
-                glsafe(::glDispatchCompute((tw + 7u) / 8u, (th + 7u) / 8u, 1));
+            const uint32_t count = m_tile_cursor < total_tiles
+                ? std::min(m_tiles_per_frame, total_tiles - m_tile_cursor)
+                : 0u;
+            if (count > 0u) {
+                // All tiles of the frame go in one dispatch; work group z computes its tile from the schedule.
+                compute_shader->set_uniform("tile_schedule",
+                    std::array<int, 4>{int(m_tile_cursor), int(stride), int(total_tiles), int(tiles_x)});
+                glsafe(::glDispatchCompute(PT_TILE_SIZE / 8u, PT_TILE_SIZE / 8u, count));
+                m_tile_cursor += count;
             }
 
             m_gpu_timer_tiles[write_query_idx] = count;

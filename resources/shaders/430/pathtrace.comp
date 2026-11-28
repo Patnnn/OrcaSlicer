@@ -94,8 +94,11 @@ layout(rgba8, binding = 3) uniform image2D aux_albedo_image;
 layout(rg32f, binding = 4) uniform image2D moment_image;
 
 uniform ivec2 image_size;
-uniform ivec2 tile_offset;
-uniform ivec2 tile_size;
+// Progressive passes trace all tiles of a frame in one dispatch: work group z traces tile
+// (cursor + z) * stride % total_tiles, where tile_schedule holds (cursor, stride, total_tiles, tiles_x).
+// Dispatching one tile at a time left most multiprocessors idle between dispatches and with too few warps
+// to hide latency.
+uniform ivec4 tile_schedule;
 uniform bool is_interactive_pass;
 uniform vec3 camera_position;
 uniform vec3 camera_right;
@@ -2051,9 +2054,13 @@ shared uint s_unconverged;
 
 void main()
 {
-    ivec2 local_px = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 pixel = local_px + tile_offset;
-    bool inside = all(lessThan(local_px, tile_size)) && all(lessThan(pixel, image_size));
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (!is_interactive_pass) {
+        uint tile_idx = ((uint(tile_schedule.x) + gl_WorkGroupID.z) * uint(tile_schedule.y)) % uint(tile_schedule.z);
+        uvec2 tile_xy = uvec2(tile_idx % uint(tile_schedule.w), tile_idx / uint(tile_schedule.w));
+        pixel += ivec2(tile_xy * gl_NumWorkGroups.xy * gl_WorkGroupSize.xy);
+    }
+    bool inside = all(lessThan(pixel, image_size));
 
     g_has_clipping = dot(clipping_plane.xyz, clipping_plane.xyz) > 0.5;
     g_has_move_filter = (move_min >= 0 || move_max >= 0);
