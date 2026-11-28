@@ -1,6 +1,6 @@
 #version 430
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 1) in;
 
 // The integers are integers here too: GLSL may flush subnormal floats and need not keep the bits of a NaN.
 struct BvhNode
@@ -70,6 +70,13 @@ layout(std430, binding = 1) readonly buffer TriangleBuffer { Triangle triangles[
 layout(std430, binding = 2) readonly buffer InstanceBuffer { Instance instances[]; };
 layout(std430, binding = 3) readonly buffer ShadingBuffer { Shading shadings[]; };
 layout(std430, binding = 4) readonly buffer TlasBuffer { BvhNode tlas_nodes[]; };
+// The traversal stacks of the threads of a work group, entry i of thread t at i * STACK_THREADS + t, so
+// that neighboring threads use neighboring banks. Local arrays would give each entry a vec4 slot of
+// local memory in NVIDIA's intermediate code, at about an eighth more GPU time in Preview and a third
+// more in Prepare on an RTX 4090.
+const int STACK_THREADS = int(gl_WorkGroupSize.x * gl_WorkGroupSize.y);
+shared uint s_blas_stack[32 * STACK_THREADS];
+shared uint s_tlas_stack[16 * STACK_THREADS];
 // Per triangle: xyz the octahedron encoded normals at its vertices, w 1 when they apply.
 layout(std430, binding = 5) readonly buffer NormalBuffer { uvec4 vertex_normals[]; };
 uniform int instance_count;
@@ -87,8 +94,11 @@ layout(rgba8, binding = 3) uniform image2D aux_albedo_image;
 layout(rg32f, binding = 4) uniform image2D moment_image;
 
 uniform ivec2 image_size;
-uniform ivec2 tile_offset;
-uniform ivec2 tile_size;
+// Progressive passes trace all tiles of a frame in one dispatch: work group z traces tile
+// (cursor + z) * stride % total_tiles, where tile_schedule holds (cursor, stride, total_tiles, tiles_x).
+// Dispatching one tile at a time left most multiprocessors idle between dispatches and with too few warps
+// to hide latency.
+uniform ivec4 tile_schedule;
 uniform bool is_interactive_pass;
 uniform vec3 camera_position;
 uniform vec3 camera_right;
@@ -1007,8 +1017,7 @@ bool traverse_blas(int mode, uint root, bool is_print_inst, bool beads, uint ins
     if (node_entry(node, z_cull, local_inv_dir, origin_inv, t_near, min(clip_far, (hit.distance + g_hit_slack) * loc_scale + tie_reach)) < 0.0)
         return false;
 
-    uint stack_index[32];
-    int stack_size = 0;
+    int stack_size = 0; // in s_blas_stack
 
     while (true) {
         uint count = node.count_and_axis & 0x3FFFFFFFu;
@@ -1026,7 +1035,7 @@ bool traverse_blas(int mode, uint root, bool is_print_inst, bool beads, uint ins
                     far_index = left;
                 }
                 if (stack_size < 32)
-                    stack_index[stack_size++] = far_index;
+                    s_blas_stack[(stack_size++) * STACK_THREADS + int(gl_LocalInvocationIndex)] = far_index;
                 node = node_a;
                 continue;
             }
@@ -1054,7 +1063,7 @@ bool traverse_blas(int mode, uint root, bool is_print_inst, bool beads, uint ins
 
         if (stack_size == 0)
             break;
-        node = nodes[stack_index[--stack_size]];
+        node = nodes[s_blas_stack[(--stack_size) * STACK_THREADS + int(gl_LocalInvocationIndex)]];
     }
     return false;
 }
@@ -1101,8 +1110,7 @@ void traverse_scene(int mode, Ray ray, inout Hit hit)
     bool use_tlas = !single && instance_count > 4;
     uint next_instance = single ? g_only_instance : 0u;
     uint end_instance = single ? g_only_instance + 1u : uint(instance_count);
-    uint stack_index[16];
-    int stack_size = 0;
+    int stack_size = 0; // in s_tlas_stack
     BvhNode node = tlas_nodes[0];
     bool walking = use_tlas && box_entry(node.bounds_min.xyz, node.bounds_max.xyz, inv_dir, origin_inv, ray_epsilon, hit.distance + g_hit_slack) >= 0.0;
     while (true) {
@@ -1128,7 +1136,7 @@ void traverse_scene(int mode, Ray ray, inout Hit hit)
                             far_index = left;
                         }
                         if (stack_size < 16)
-                            stack_index[stack_size++] = far_index;
+                            s_tlas_stack[(stack_size++) * STACK_THREADS + int(gl_LocalInvocationIndex)] = far_index;
                         node = node_a;
                         continue;
                     }
@@ -1147,7 +1155,7 @@ void traverse_scene(int mode, Ray ray, inout Hit hit)
                 if (stack_size == 0)
                     walking = false;
                 else
-                    node = tlas_nodes[stack_index[--stack_size]];
+                    node = tlas_nodes[s_tlas_stack[(--stack_size) * STACK_THREADS + int(gl_LocalInvocationIndex)]];
                 if (found)
                     break;
             }
@@ -2046,9 +2054,13 @@ shared uint s_unconverged;
 
 void main()
 {
-    ivec2 local_px = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 pixel = local_px + tile_offset;
-    bool inside = all(lessThan(local_px, tile_size)) && all(lessThan(pixel, image_size));
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (!is_interactive_pass) {
+        uint tile_idx = ((uint(tile_schedule.x) + gl_WorkGroupID.z) * uint(tile_schedule.y)) % uint(tile_schedule.z);
+        uvec2 tile_xy = uvec2(tile_idx % uint(tile_schedule.w), tile_idx / uint(tile_schedule.w));
+        pixel += ivec2(tile_xy * gl_NumWorkGroups.xy * gl_WorkGroupSize.xy);
+    }
+    bool inside = all(lessThan(pixel, image_size));
 
     g_has_clipping = dot(clipping_plane.xyz, clipping_plane.xyz) > 0.5;
     g_has_move_filter = (move_min >= 0 || move_max >= 0);

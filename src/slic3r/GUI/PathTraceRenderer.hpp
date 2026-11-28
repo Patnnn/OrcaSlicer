@@ -171,8 +171,9 @@ private:
     bool m_gpu_timer_query_in_flight[2]{false, false};
     bool m_gpu_timer_is_interactive[2]{false, false};
     std::array<unsigned int, 2> m_gpu_timer_res[2]{{0, 0}, {0, 0}};
-    // Tiles dispatched in each timer slot, and the GPU time per tile they measured.
+    // Tiles dispatched in each timer slot, and whether that dispatch was a short end-of-sample tail.
     std::array<uint32_t, 2> m_gpu_timer_tiles{0, 0};
+    std::array<bool, 2> m_gpu_timer_short_tail{false, false};
     float m_gpu_ms_per_tile{0.0f};
     // The mean of the last GPU times of the dispatches, for the overlay only: a single one follows the
     // tiles of its frame and changes too fast to read.
@@ -258,7 +259,7 @@ private:
     bool upload_scene(size_t geom_signature);
     bool allocate_images(uint32_t full_width, uint32_t full_height, size_t geom_signature);
     void update_instances_and_tlas(size_t transform_signature);
-    void read_back_gpu_times(int write_query_idx, int read_query_idx, uint32_t full_width, float min_orbit_scale, float max_orbit_scale);
+    void read_back_gpu_times(int write_query_idx, int read_query_idx, uint32_t full_width, float min_orbit_scale, float max_orbit_scale, float tile_budget_ms);
     // Resolves the accumulation of the last pass into the interactive or the full resolution display
     // images, through the denoiser.
     void resolve_image(GLShaderProgram& shader, bool interactive, uint32_t width, uint32_t height, uint32_t samples);
