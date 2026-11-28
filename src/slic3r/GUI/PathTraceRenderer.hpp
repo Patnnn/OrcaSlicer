@@ -79,6 +79,12 @@ private:
         // Adaptive sampling: the error of a pixel's average, in steps of 8 bit sRGB, below which it stops
         // taking samples, see adaptive_error in pathtrace.comp.
         float adaptive_error;
+        // The share of the full render size the progressive passes take on each side, or 0 to choose it
+        // from the measured cost, see choose_progressive_scale().
+        float resolution_scale;
+        // The GPU time a sample at the full render size may take before the automatic scale lowers the
+        // resolution: higher presets wait longer for a sharp image.
+        float auto_sample_ms;
     };
 
     GLCanvas3D& m_canvas;
@@ -127,6 +133,12 @@ private:
     // All path tracing images are allocated at the full render size; the interactive pass renders
     // into their top left corner, of this size.
     std::array<unsigned int, 2> m_gpu_interactive_size{0, 0};
+    // The progressive passes render into the top left corner too, at this share of the full render size
+    // on each side, and the full resolution display image last resolved holds this size.
+    float m_progressive_scale{1.0f};
+    std::array<unsigned int, 2> m_gpu_display_size{0, 0};
+    // Whether the automatic scale of this accumulation is chosen, from the GPU time of its first tiles.
+    bool m_progressive_scale_chosen{false};
     // The previous interactive frame, which the next one reprojects and blends with: copies of its
     // accumulation, bed term, first surfaces and their class, and the camera and size it was rendered
     // with. Valid while nothing but the camera changed since.
@@ -259,6 +271,9 @@ private:
     bool allocate_images(uint32_t full_width, uint32_t full_height, size_t geom_signature);
     void update_instances_and_tlas(size_t transform_signature);
     void read_back_gpu_times(int write_query_idx, int read_query_idx, uint32_t full_width, float min_orbit_scale, float max_orbit_scale);
+    // Picks the automatic scale of the progressive passes once the GPU time of their tiles is known, and
+    // returns whether it changed.
+    bool choose_progressive_scale(uint32_t full_width, uint32_t full_height, float target_sample_ms);
     // Resolves the accumulation of the last pass into the interactive or the full resolution display
     // images, through the denoiser.
     void resolve_image(GLShaderProgram& shader, bool interactive, uint32_t width, uint32_t height, uint32_t samples);
