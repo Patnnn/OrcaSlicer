@@ -1653,7 +1653,7 @@ bool PathTraceRenderer::allocate_images(uint32_t full_width, uint32_t full_heigh
     return true;
 }
 
-void PathTraceRenderer::read_back_gpu_times(int write_query_idx, int read_query_idx, uint32_t full_width, float min_orbit_scale, float max_orbit_scale)
+void PathTraceRenderer::read_back_gpu_times(int write_query_idx, int read_query_idx, uint32_t full_width, float min_orbit_scale, float max_orbit_scale, float tile_budget_ms)
 {
     // Read back the GPU time of earlier dispatches. The slot about to be reused was written
     // two frames ago: still unread, it means the GPU runs that far behind, and its time is
@@ -1689,7 +1689,10 @@ void PathTraceRenderer::read_back_gpu_times(int write_query_idx, int read_query_
             }
         } else {
             m_gpu_dispatch_full_res_ms.add(elapsed_ms);
-            if (m_gpu_timer_tiles[slot] > 0)
+            // Short end-of-sample tails fill too few multiprocessors to extrapolate per-tile cost,
+            // unless they still exceeded the frame budget on their own.
+            const bool skip_short = m_gpu_timer_short_tail[slot] && elapsed_ms < tile_budget_ms;
+            if (m_gpu_timer_tiles[slot] > 0 && !skip_short)
                 m_gpu_ms_per_tile = elapsed_ms / float(m_gpu_timer_tiles[slot]);
         }
         m_gpu_timer_query_in_flight[slot] = false;
@@ -2198,7 +2201,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
 
         const int read_query_idx = 1 - m_gpu_timer_query_idx;
         const int write_query_idx = m_gpu_timer_query_idx;
-        read_back_gpu_times(write_query_idx, read_query_idx, full_width, quality.min_orbit_scale, quality.max_orbit_scale);
+        read_back_gpu_times(write_query_idx, read_query_idx, full_width, quality.min_orbit_scale, quality.max_orbit_scale, quality.tile_budget_ms);
 
         m_gpu_timer_is_interactive[write_query_idx] = interactive_pass;
         m_gpu_timer_res[write_query_idx] = {render_width, render_height};
@@ -2250,6 +2253,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             m_gpu_dispatch_full_res_ms.clear();
             m_gpu_ms_per_tile = 0.0f;
             m_gpu_timer_tiles[write_query_idx] = 0;
+            m_gpu_timer_short_tail[write_query_idx] = false;
             m_gpu_interactive_size = {render_width, render_height};
             resolve_interactive = true;
 
@@ -2283,11 +2287,11 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             }
 
             if (m_gpu_ms_per_tile > 0.0f) {
-                // Grow smoothly, but cut back at once when over budget.
+                // Grow smoothly, rounding up so growth cannot stall at total_tiles - 1; cut back at once when over budget.
                 const uint32_t ideal_tiles = std::clamp(uint32_t(std::floor(quality.tile_budget_ms / std::max(0.05f, m_gpu_ms_per_tile))), 1u, total_tiles);
-                m_tiles_per_frame = ideal_tiles < m_tiles_per_frame
+                m_tiles_per_frame = ideal_tiles <= m_tiles_per_frame
                     ? ideal_tiles
-                    : std::clamp(uint32_t(std::lround(0.7f * m_tiles_per_frame + 0.3f * ideal_tiles)), 1u, total_tiles);
+                    : std::clamp(uint32_t(std::ceil(0.7f * float(m_tiles_per_frame) + 0.3f * float(ideal_tiles))), 1u, total_tiles);
             }
 
             compute_shader->set_uniform("is_interactive_pass", false);
@@ -2299,6 +2303,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             const uint32_t count = m_tile_cursor < total_tiles
                 ? std::min(m_tiles_per_frame, total_tiles - m_tile_cursor)
                 : 0u;
+            m_gpu_timer_short_tail[write_query_idx] = (count > 0u && count < m_tiles_per_frame && (m_tile_cursor + count >= total_tiles));
             if (count > 0u) {
                 // All tiles of the frame go in one dispatch; work group z computes its tile from the schedule.
                 compute_shader->set_uniform("tile_schedule",
