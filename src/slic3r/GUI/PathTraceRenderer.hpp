@@ -88,6 +88,9 @@ private:
     // Whether the uploaded scene has shading normals, which do not stay on the CPU.
     bool m_gpu_has_vertex_normals{false};
     std::vector<size_t> m_gpu_tri_vertex_id;
+    // Compact material palette (16 B/unique material) and per-primitive 32-bit material IDs.
+    std::vector<std::array<float, 4>> m_gpu_materials;
+    std::vector<uint32_t> m_gpu_material_indices;
     // The first and last move of each layer of the toolpaths, for the layer shading, and the geometry
     // signature they were found for.
     std::vector<std::array<uint32_t, 2>> m_layer_moves;
@@ -97,6 +100,7 @@ private:
     unsigned int m_gpu_node_buffer{0};
     unsigned int m_gpu_triangle_buffer{0};
     unsigned int m_gpu_shading_buffer{0};
+    unsigned int m_gpu_material_buffer{0};
     // Shading normals of the triangles, Prepare only: toolpaths have their own bead normals.
     unsigned int m_gpu_normal_buffer{0};
     unsigned int m_gpu_instance_buffer{0};
@@ -206,6 +210,8 @@ private:
         size_t geom_signature{0};
         size_t color_signature{0};
         PathTraceGpuScene gpu_scene;
+        std::vector<std::array<float, 4>> gpu_materials;
+        std::vector<uint32_t> gpu_material_indices;
         std::vector<VolumeBlas> volume_blas;
         std::vector<size_t> gpu_tri_vertex_id;
     };

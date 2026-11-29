@@ -23,11 +23,8 @@ struct Triangle
     float opacity;
 };
 
-struct Shading
-{
-    vec4 albedo;
-    vec4 params; // x: layer_height, y: roughness + 2 * sss_mode, z: facet kind, 4 for the markers, travels and wipes of Preview
-};
+// Compact shading: each primitive holds a 32-bit material ID into the deduplicated MaterialBuffer
+// (rgb: linear albedo, w: roughness + 2 * sss_mode + 8 * is_marker).
 
 struct Ray
 {
@@ -68,8 +65,9 @@ struct Instance
 layout(std430, binding = 0) readonly buffer NodeBuffer { BvhNode nodes[]; };
 layout(std430, binding = 1) readonly buffer TriangleBuffer { Triangle triangles[]; };
 layout(std430, binding = 2) readonly buffer InstanceBuffer { Instance instances[]; };
-layout(std430, binding = 3) readonly buffer ShadingBuffer { Shading shadings[]; };
+layout(std430, binding = 3) readonly buffer MaterialIndexBuffer { uint material_indices[]; };
 layout(std430, binding = 4) readonly buffer TlasBuffer { BvhNode tlas_nodes[]; };
+layout(std430, binding = 6) readonly buffer MaterialBuffer { vec4 materials[]; };
 // Per triangle: xyz the octahedron encoded normals at its vertices, w 1 when they apply.
 layout(std430, binding = 5) readonly buffer NormalBuffer { uvec4 vertex_normals[]; };
 uniform int instance_count;
@@ -577,7 +575,18 @@ void filament_layer(vec3 color, float thickness, out vec3 reflectance, out vec3 
     transmittance = b / d;
 }
 
-int shading_sss_mode(Shading sh) { return clamp(int(floor(sh.params.y * 0.5 + 1e-4)), 0, 3); }
+vec4 read_shading_vec4(uint i) { return materials[material_indices[i]]; }
+bool shading_is_marker(vec4 sh) { return sh.w >= 7.5; }
+int shading_sss_mode(vec4 sh)
+{
+    float meta = shading_is_marker(sh) ? (sh.w - 8.0) : sh.w;
+    return clamp(int(floor(meta * 0.5 + 1e-4)), 0, 3);
+}
+float shading_roughness(vec4 sh, int sss)
+{
+    float meta = shading_is_marker(sh) ? (sh.w - 8.0) : sh.w;
+    return clamp(meta - 2.0 * float(sss), 0.05, 1.0);
+}
 
 float transmitted_cos(float cos_i) { return sqrt(max(0.0, 1.0 - (1.0 - cos_i * cos_i) / (IOR * IOR))); }
 
@@ -742,14 +751,14 @@ bool shadow_leaf_test(uint i, Ray local_ray, float loc_scale)
         return true;
     }
 
-    Shading sh = shadings[i];
+    vec3 sh_albedo = read_shading_vec4(i).rgb;
     vec3 e1 = tri.b.xyz - tri.a.xyz;
     vec3 e2 = tri.c.xyz - tri.a.xyz;
     float cos_i = clamp(abs(det) / max(length(cross(e1, e2)), 1e-20), 0.0, 1.0);
     float wall = PREPARE_WALL / max(transmitted_cos(cos_i), 0.2);
-    g_sh_walls *= (1.0 - fresnel_dielectric(cos_i, IOR)) * wall_transmittance(sh.albedo.rgb, opacity, wall);
+    g_sh_walls *= (1.0 - fresnel_dielectric(cos_i, IOR)) * wall_transmittance(sh_albedo, opacity, wall);
     if (tri.tag_z < 0.0) {
-        vec3 extinction = straight_extinction(opacity) + dye_extinction(sh.albedo.rgb);
+        vec3 extinction = straight_extinction(opacity) + dye_extinction(sh_albedo);
         g_sh_tau_interior += extinction * (PREPARE_INFILL_DENSITY * (det > 0.0 ? -t_world : t_world));
     }
     ++g_sh_hits;
@@ -966,7 +975,7 @@ bool shadow_bead_test(uint i, Ray local_ray, float loc_scale)
         return true;
     }
 
-    vec3 albedo = shadings[i].albedo.rgb;
+    vec3 albedo = read_shading_vec4(i).rgb;
     vec3 half_wall = wall_transmittance(albedo, opacity, 0.5 * (t_out - t_in) / loc_scale);
     vec3 offset;
     float t_exit = 1.0 - fresnel_dielectric(abs(dot(bead_normal(br, t_out, offset), br.direction)), IOR);
@@ -1533,7 +1542,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
         }
 
         if (filament_layers && !layers_started && depth == 0 && has_hit && hit.bead && hit.front_face &&
-            hit.opacity >= OPAQUE_OPACITY && shadings[hit.tri_index].params.z <= 3.5) {
+            hit.opacity >= OPAQUE_OPACITY && !shading_is_marker(read_shading_vec4(hit.tri_index))) {
             layers_started = true;
             layers_marching = true;
             layers_ray = r;
@@ -1553,17 +1562,17 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
             // The bed, right behind the last layer.
             if (has_hit && hit.tag < -1.5) {
                 stop = true;
-                base = saunderson_inside(shadings[hit.tri_index].albedo.rgb);
+                base = saunderson_inside(read_shading_vec4(hit.tri_index).rgb);
             } else if (has_hit && hit.front_face && hit.distance > LAYER_AIR_GAP) {
                 stop = true;
-            } else if (has_hit && (!hit.bead || shadings[hit.tri_index].params.z > 3.5)) {
+            } else if (has_hit && (!hit.bead || shading_is_marker(read_shading_vec4(hit.tri_index)))) {
                 // A marker within the print, whose hit lies its bias before it.
                 advance = hit.distance + max(triangles[hit.tri_index].opacity - 2.0, 0.0);
             } else if (has_hit) {
                 // From inside a bead overlapping the last one, only the rest of it counts.
                 float thickness = hit.front_face ? hit.chord : hit.distance;
                 advance = hit.front_face ? hit.distance + hit.chord : hit.distance;
-                vec3 layer_color = shadings[hit.tri_index].albedo.rgb;
+                vec3 layer_color = read_shading_vec4(hit.tri_index).rgb;
                 layer_shading(layer_color, triangles[hit.tri_index].vertex_id);
                 vec3 layer_reflect;
                 vec3 layer_through;
@@ -1609,7 +1618,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
 
         // A back face of a translucent part in Prepare closes a segment through its sparse infill.
         if (has_hit && !hit.front_face && hit.tag > -1.5 && hit.tag < 0.0 && hit.opacity < OPAQUE_OPACITY) {
-            vec3 extinction = straight_extinction(hit.opacity) + dye_extinction(shadings[hit.tri_index].albedo.rgb);
+            vec3 extinction = straight_extinction(hit.opacity) + dye_extinction(read_shading_vec4(hit.tri_index).rgb);
             throughput *= exp(-extinction * (PREPARE_INFILL_DENSITY * hit.distance));
         }
 
@@ -1636,7 +1645,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
             }
             if (!chain) {
                 // Seen in a reflection or from a bounce: shade it with the albedo of the plate.
-                vec3 plate_albedo = shadings[hit.tri_index].albedo.rgb;
+                vec3 plate_albedo = read_shading_vec4(hit.tri_index).rgb;
                 contribute(throughput * plate_albedo * (0.22 * fill_ndl + sky_irradiance(n)), depth);
                 queue_shadow(offset_ray(hit.position, n), l, throughput * plate_albedo * (0.70 * ndl), depth, false);
                 done = true;
@@ -1665,11 +1674,11 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
             continue;
         }
 
-        Shading sh = shadings[hit.tri_index];
-        vec3 albedo = sh.albedo.rgb;
+        vec4 sh = read_shading_vec4(hit.tri_index);
+        vec3 albedo = sh.rgb;
         float opacity = hit.opacity;
         bool toolpath = hit.tag >= 0.0;
-        bool marker = toolpath && sh.params.z > 3.5;
+        bool marker = toolpath && shading_is_marker(sh);
         if (toolpath && !marker) {
             float dim = layer_shading(albedo, triangles[hit.tri_index].vertex_id);
             if (depth == 0 && trans == 0)
@@ -1685,7 +1694,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
             layers_ready = false;
         }
         int sss = shading_sss_mode(sh);
-        float roughness = clamp(sh.params.y - 2.0 * float(sss), 0.05, 1.0);
+        float roughness = shading_roughness(sh, sss);
         float alpha = max(roughness * roughness, alpha_floor);
         if (toolpath && is_preview_canvas && !glossy_toolpaths)
             alpha = max(alpha, SOFT_TOOLPATH_ALPHA);
