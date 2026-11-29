@@ -596,6 +596,7 @@ void PathTraceRenderer::reset_accumulation()
 {
     m_gpu_samples = 0;
     m_tile_cursor = 0;
+    m_last_resolved_samples = 0;
     // The full resolution display image no longer shows this view.
     m_gpu_display_size = {0, 0};
 }
@@ -2205,6 +2206,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         if (!interactive_pass && choose_progressive_scale(full_width, full_height, quality.auto_sample_ms)) {
             m_gpu_samples = 1;
             m_tile_cursor = 0;
+            m_last_resolved_samples = 0;
         }
 
         const uint32_t render_width = interactive_pass ? interactive_width : progressive_extent(full_width, m_progressive_scale);
@@ -2303,6 +2305,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
 
             m_gpu_samples = 1;
             m_tile_cursor = 0;
+            m_last_resolved_samples = 0;
             m_tiles_per_frame = 4u;
             m_gpu_dispatch_full_res_ms.clear();
             m_gpu_ms_per_tile = 0.0f;
@@ -2394,8 +2397,18 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             if (m_tile_cursor >= total_tiles) {
                 m_tile_cursor = 0;
                 m_gpu_samples += sample_count;
-                // The display only takes whole samples, so it never shows tiles at different sample counts.
-                resolve_full = true;
+                const uint32_t completed_samples = m_gpu_samples - 1u;
+                // Denoise every sample early for responsiveness, then throttle as variance stabilizes
+                // so later samples refresh every 2 or 4 spp while always resolving the final sample.
+                const uint32_t resolve_interval = (completed_samples <= 16u) ? 1u
+                                                : (completed_samples <= 64u) ? 2u : 4u;
+                if (m_gpu_samples >= target_max_samples ||
+                    completed_samples < m_last_resolved_samples ||
+                    (completed_samples - m_last_resolved_samples) >= resolve_interval) {
+                    // The display only takes whole samples, so it never shows tiles at different sample counts.
+                    resolve_full = true;
+                    m_last_resolved_samples = completed_samples;
+                }
             }
         }
 
