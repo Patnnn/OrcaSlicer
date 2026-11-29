@@ -32,6 +32,9 @@
 #include <utility>
 #include <vector>
 
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Color.hpp"
@@ -633,6 +636,252 @@ void PathTraceRenderer::render_fps_overlay(ImGuiWrapper& imgui) const
     }
 }
 
+namespace {
+
+constexpr uint8_t RAW_EXTR = 1u << 0;
+constexpr uint8_t RAW_TRAVEL = 1u << 1;
+constexpr uint8_t RAW_OPTION = 1u << 2;
+constexpr uint8_t RAW_WIPE = 1u << 3;
+constexpr uint8_t RAW_ROLE_VIS = 1u << 4;
+
+float raw_overlay_opacity(uint8_t flags)
+{
+    return 2.0f + ((flags & RAW_OPTION) ? 0.1f : (flags & RAW_WIPE) ? 0.05f : 0.0f);
+}
+
+struct ExpandedPreview
+{
+    std::vector<PathTraceBead> preview_beads;
+    std::vector<size_t> source_bead_vertex_id;
+    std::vector<float> source_bead_tag_z;
+    std::vector<float> source_bead_height;
+    std::vector<float> source_bead_role;
+    std::vector<PathTraceTriangle> preview_triangles;
+    std::vector<size_t> source_tri_vertex_id;
+    std::vector<float> source_tri_tag_z;
+    std::vector<float> source_tri_height;
+    std::vector<float> source_tri_role;
+    std::vector<float> source_tri_opacity;
+};
+
+template<typename RawPreviewData>
+ExpandedPreview expand_raw_preview(const RawPreviewData& raw_data, const std::vector<int>& extruder_sss_families, const std::atomic<bool>* cancel_token)
+{
+    ExpandedPreview out;
+    const auto& vertices = raw_data.vertices;
+    const size_t total_vertices = vertices.size();
+    if (total_vertices <= 1)
+        return out;
+
+    struct ToolpathSegment
+    {
+        Vec3f p0;
+        Vec3f p1;
+        float width;
+        float height;
+        size_t vertex_id;
+        libvgcode::EGCodeExtrusionRole role;
+        uint8_t extruder_id{0};
+    };
+    std::vector<ToolpathSegment> segments;
+    segments.reserve(std::min<size_t>(500000, total_vertices * 2));
+    for (size_t i = 0; i + 1 < total_vertices; ++i) {
+        if ((i & 65535u) == 0u && cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))
+            return {};
+        const auto& curr = vertices[i];
+        const auto& next = vertices[i + 1];
+        if ((curr.flags & RAW_EXTR) == 0 || (next.flags & RAW_EXTR) == 0 || next.width <= 0.0f || next.height <= 0.0f)
+            continue;
+        if ((next.flags & RAW_ROLE_VIS) == 0)
+            continue;
+        const float z_shift = 0.5f * next.height;
+        const Vec3f p0{curr.position.x(), curr.position.y(), curr.position.z() - z_shift};
+        const Vec3f p1{next.position.x(), next.position.y(), next.position.z() - z_shift};
+        const Vec3f delta = p1 - p0;
+        const float curr_len_sq = delta.squaredNorm();
+        if (curr_len_sq < 1e-8f)
+            continue;
+        const float curr_len = std::sqrt(curr_len_sq);
+        const float seg_max_len = max_segment_length(delta);
+
+        if (!segments.empty() && curr_len < seg_max_len) {
+            ToolpathSegment& prev = segments.back();
+            const auto& prev_v = vertices[prev.vertex_id];
+            if (prev_v.extruder_id == next.extruder_id &&
+                prev.role == next.role &&
+                std::abs(prev.width - next.width) < 1e-3f &&
+                std::abs(prev.height - next.height) < 1e-3f &&
+                (prev.p1 - p0).squaredNorm() < 1e-6f) {
+                const Vec3f prev_vec = prev.p1 - prev.p0;
+                const float prev_len = prev_vec.norm();
+                if (prev_len > 1e-5f && (prev_len + curr_len) <= seg_max_len) {
+                    const Vec3f prev_dir = prev_vec / prev_len;
+                    const Vec3f curr_dir = delta / curr_len;
+                    if (prev_dir.dot(curr_dir) > 0.99995f) {
+                        const Vec3f total_dir = (p1 - prev.p0).normalized();
+                        const float perp_dist_sq = ((prev.p1 - prev.p0) - (prev.p1 - prev.p0).dot(total_dir) * total_dir).squaredNorm();
+                        if (perp_dist_sq < 1e-6f &&
+                            (!raw_data.merge_by_color ||
+                             (prev_v.rgba[0] == next.rgba[0] && prev_v.rgba[1] == next.rgba[1] && prev_v.rgba[2] == next.rgba[2]))) {
+                            prev.p1 = p1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if (curr_len > seg_max_len) {
+            const int pieces = std::min(64, int(std::ceil(curr_len / seg_max_len)));
+            const Vec3f step = delta * (1.0f / float(pieces));
+            Vec3f sub_p0 = p0;
+            for (int p = 0; p < pieces; ++p) {
+                const Vec3f sub_p1 = (p + 1 == pieces) ? p1 : (p0 + step * float(p + 1));
+                segments.push_back(ToolpathSegment{sub_p0, sub_p1, next.width, next.height, i + 1, next.role, next.extruder_id});
+                sub_p0 = sub_p1;
+            }
+        } else {
+            segments.push_back(ToolpathSegment{p0, p1, next.width, next.height, i + 1, next.role, next.extruder_id});
+        }
+    }
+
+    if (cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))
+        return {};
+
+    out.preview_beads.resize(segments.size());
+    out.source_bead_vertex_id.resize(segments.size());
+    out.source_bead_tag_z.resize(segments.size());
+    out.source_bead_height.resize(segments.size());
+    out.source_bead_role.resize(segments.size());
+
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, segments.size(), 8192),
+        [&](const tbb::blocked_range<size_t>& range) {
+            for (size_t s = range.begin(); s < range.end(); ++s) {
+                const ToolpathSegment& seg = segments[s];
+                const Vec4f def_lin = to_linear_albedo(0.75f, 0.77f, 0.80f, 1.0f);
+                float seg_opacity = 1.0f;
+                Vec3f seg_rgb{def_lin.x(), def_lin.y(), def_lin.z()};
+                if (seg.vertex_id != SIZE_MAX) {
+                    const auto& rgba = vertices[seg.vertex_id].rgba;
+                    const Vec4f lin = to_linear_albedo(float(rgba[0]) / 255.0f, float(rgba[1]) / 255.0f, float(rgba[2]) / 255.0f, float(rgba[3]) / 255.0f);
+                    seg_rgb = {lin.x(), lin.y(), lin.z()};
+                    seg_opacity = lin.w();
+                }
+                const float roughness = 0.35f;
+                const size_t ext_idx = (seg.extruder_id > 0) ? size_t(seg.extruder_id - 1) : 0;
+                const int sss_mode = sss_mode_for_extruder(extruder_sss_families, ext_idx, seg_opacity, seg_rgb);
+                const Vec3f lift{0.0f, 0.0f, seg.role == libvgcode::EGCodeExtrusionRole::Ironing ? 1e-3f : 0.0f};
+                PathTraceBead bead;
+                bead.p0 = seg.p0 + lift;
+                bead.p1 = seg.p1 + lift;
+                bead.width = std::max(seg.width, 0.02f);
+                bead.height = std::max(seg.height, 0.02f);
+                bead.albedo = Vec4f{seg_rgb.x(), seg_rgb.y(), seg_rgb.z(), seg_opacity};
+                out.preview_beads[s] = bead;
+                out.source_bead_vertex_id[s] = seg.vertex_id;
+                out.source_bead_tag_z[s] = seg.p0.z() + 0.5f * seg.height;
+                out.source_bead_height[s] = seg.height;
+                out.source_bead_role[s] = roughness + float(sss_mode) * 2.0f;
+            }
+        });
+
+    const auto push_tri = [&](const Vec3f& pA, const Vec3f& pB, const Vec3f& pC, const Vec4f& albedo,
+                              size_t vertex_id, float tag_z, float height, uint8_t flags) {
+        PathTraceTriangle tri;
+        tri.a = pA; tri.b = pB; tri.c = pC;
+        tri.albedo = albedo;
+        out.preview_triangles.push_back(std::move(tri));
+        out.source_tri_vertex_id.push_back(vertex_id);
+        out.source_tri_tag_z.push_back(tag_z);
+        out.source_tri_height.push_back(height);
+        out.source_tri_role.push_back(0.35f);
+        out.source_tri_opacity.push_back(raw_overlay_opacity(flags));
+    };
+
+    if (raw_data.any_marker) {
+        constexpr int sides = 16;
+        std::array<float, sides + 1> cos_tab{};
+        std::array<float, sides + 1> sin_tab{};
+        for (int s = 0; s <= sides; ++s) {
+            const float ang = 2.0f * float(PI) * float(s) / float(sides);
+            cos_tab[size_t(s)] = std::cos(ang);
+            sin_tab[size_t(s)] = std::sin(ang);
+        }
+        for (size_t i = 0; i < total_vertices; ++i) {
+            if ((i & 65535u) == 0u && cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))
+                return {};
+            const auto& v = vertices[i];
+            if ((v.flags & RAW_OPTION) == 0)
+                continue;
+            const size_t option = size_t(libvgcode::move_type_to_option(v.type));
+            if (option >= raw_data.marker_visible.size() || !raw_data.marker_visible[option])
+                continue;
+            const Vec4f& marker_color = raw_data.marker_albedo[option];
+            const float h = (v.height > 0.01f ? v.height : 0.20f);
+            const float w = (v.width > 0.01f ? v.width : 0.45f);
+            const float half_h = h * raw_data.marker_scale[option];
+            const float r = w * raw_data.marker_scale[option];
+            const Vec3f center{v.position.x(), v.position.y(), v.position.z() - 0.5f * h};
+            const Vec3f top = center + Vec3f(0.0f, 0.0f, half_h);
+            const Vec3f bot = center - Vec3f(0.0f, 0.0f, half_h);
+            for (int s = 0; s < sides; ++s) {
+                const Vec3f p0 = center + Vec3f(r * cos_tab[size_t(s)], r * sin_tab[size_t(s)], 0.0f);
+                const Vec3f p1 = center + Vec3f(r * cos_tab[size_t(s + 1)], r * sin_tab[size_t(s + 1)], 0.0f);
+                push_tri(top, p0, p1, marker_color, i, center.z(), h, v.flags);
+                push_tri(bot, p1, p0, marker_color, i, center.z(), h, v.flags);
+            }
+        }
+    }
+
+    if (raw_data.travels_visible || raw_data.wipes_visible) {
+        for (size_t i = 0; i + 1 < total_vertices; ++i) {
+            if ((i & 65535u) == 0u && cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))
+                return {};
+            const auto& curr = vertices[i];
+            const auto& next = vertices[i + 1];
+            const bool next_is_travel = (next.flags & RAW_TRAVEL) != 0;
+            const bool next_is_wipe = (next.flags & RAW_WIPE) != 0;
+            if (curr.type != next.type || !((raw_data.travels_visible && next_is_travel) || (raw_data.wipes_visible && next_is_wipe)))
+                continue;
+            const Vec3f& p0 = curr.position;
+            const Vec3f& p1 = next.position;
+            const Vec3f delta = p1 - p0;
+            const float len = delta.norm();
+            if (len < 1e-5f)
+                continue;
+            const float half = 0.5f * (next_is_travel ? libvgcode::DEFAULT_TRAVELS_RADIUS_MM : libvgcode::DEFAULT_WIPES_RADIUS_MM);
+            const Vec3f dir = delta / len;
+            Vec3f right = dir.cross(Vec3f::UnitZ());
+            right = right.norm() > 1e-4f ? right.normalized() : Vec3f::UnitX();
+            const Vec3f wr = right * half;
+            const Vec3f wu = right.cross(dir) * half;
+            const auto& rgba = next.rgba;
+            const Vec4f albedo = to_linear_albedo(float(rgba[0]) / 255.0f, float(rgba[1]) / 255.0f, float(rgba[2]) / 255.0f, 1.0f);
+            const float tag_z = std::max(p0.z(), p1.z());
+            const auto add_quad = [&](const Vec3f& p00, const Vec3f& p10, const Vec3f& p11, const Vec3f& p01) {
+                push_tri(p00, p10, p11, albedo, i + 1, tag_z, 2.0f * half, next.flags);
+                push_tri(p00, p11, p01, albedo, i + 1, tag_z, 2.0f * half, next.flags);
+            };
+
+            const Vec3f start = p0 - dir * half;
+            const Vec3f end = p1 + dir * half;
+            const int pieces = std::min(64, int(std::ceil((len + 2.0f * half) / max_segment_length(delta))));
+            for (int p = 0; p < pieces; ++p) {
+                const Vec3f a = start + (end - start) * (float(p) / float(pieces));
+                const Vec3f b = start + (end - start) * (float(p + 1) / float(pieces));
+                add_quad(a + wr, b + wr, b + wu, a + wu);
+                add_quad(a + wu, b + wu, b - wr, a - wr);
+                add_quad(a - wr, b - wr, b - wu, a - wu);
+                add_quad(a - wu, b - wu, b + wr, a + wr);
+            }
+            add_quad(start + wr, start + wu, start - wr, start - wu);
+            add_quad(end + wu, end + wr, end - wu, end - wr);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
     BvhJob job,
     std::shared_ptr<std::atomic<bool>> cancel_token)
@@ -663,56 +912,97 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
     };
 
     if (job.is_preview) {
-        if (job.preview_beads.empty() && job.preview_triangles.empty())
+        ExpandedPreview expanded = expand_raw_preview(job.raw_preview, job.extruder_sss_families, cancel_token.get());
+        job.raw_preview.vertices.clear();
+        job.raw_preview.vertices.shrink_to_fit();
+        if (cancel_token && cancel_token->load(std::memory_order_relaxed))
+            return {};
+        if (expanded.preview_beads.empty() && expanded.preview_triangles.empty())
             return result;
 
         // The toolpaths, one bead per segment, in an instance of their own: its BVH holds beads.
-        PathTraceGpuScene beads = build_path_trace_gpu_scene(job.preview_beads, cancel_token.get());
-        job.preview_beads.clear();
-        job.preview_beads.shrink_to_fit();
+        PathTraceGpuScene beads = build_path_trace_gpu_scene(expanded.preview_beads, cancel_token.get());
+        expanded.preview_beads.clear();
+        expanded.preview_beads.shrink_to_fit();
         if (cancel_token && cancel_token->load(std::memory_order_relaxed))
             return {};
         if (!beads.nodes.empty()) {
-            for (size_t i = 0; i < beads.triangles.size(); ++i) {
-                const size_t src_idx = beads.original_indices[i];
-                beads.triangles[i].a[3] = job.source_bead_tag_z[src_idx];
-                beads.triangles[i].b[3] = vertex_id_bits(uint32_t(job.source_bead_vertex_id[src_idx]));
-                beads.shadings[i].params = {job.source_bead_height[src_idx], job.source_bead_role[src_idx], 0.0f, 0.0f};
-                result.gpu_tri_vertex_id.push_back(job.source_bead_vertex_id[src_idx]);
-            }
+            result.gpu_tri_vertex_id.resize(beads.triangles.size());
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, beads.triangles.size()),
+                [&](const tbb::blocked_range<size_t>& range) {
+                    for (size_t i = range.begin(); i < range.end(); ++i) {
+                        const size_t src_idx = beads.original_indices[i];
+                        beads.triangles[i].a[3] = expanded.source_bead_tag_z[src_idx];
+                        beads.triangles[i].b[3] = vertex_id_bits(uint32_t(expanded.source_bead_vertex_id[src_idx]));
+                        beads.shadings[i].params = {expanded.source_bead_height[src_idx], expanded.source_bead_role[src_idx], 0.0f, 0.0f};
+                        result.gpu_tri_vertex_id[i] = expanded.source_bead_vertex_id[src_idx];
+                    }
+                });
             VolumeBlas blas = append_blas(beads);
             blas.beads = true;
             result.volume_blas.push_back(blas);
         }
 
         // The markers, travels and wipes, triangles exempt from shadows (facet kind 4).
-        if (!job.preview_triangles.empty()) {
-            PathTraceGpuScene triangles = build_path_trace_gpu_scene(job.preview_triangles, cancel_token.get(), false);
+        if (!expanded.preview_triangles.empty()) {
+            PathTraceGpuScene triangles = build_path_trace_gpu_scene(expanded.preview_triangles, cancel_token.get(), false);
+            expanded.preview_triangles.clear();
+            expanded.preview_triangles.shrink_to_fit();
             if (cancel_token && cancel_token->load(std::memory_order_relaxed))
                 return {};
             if (!triangles.nodes.empty()) {
-                for (size_t i = 0; i < triangles.triangles.size(); ++i) {
-                    const size_t src_idx = triangles.original_indices[i];
-                    triangles.triangles[i].a[3] = job.source_tri_tag_z[src_idx];
-                    triangles.triangles[i].b[3] = vertex_id_bits(uint32_t(job.source_tri_vertex_id[src_idx]));
-                    triangles.triangles[i].c[3] = job.source_tri_opacity[src_idx];
-                    triangles.shadings[i].albedo[3] = std::min(job.source_tri_opacity[src_idx], 1.0f);
-                    triangles.shadings[i].params = {job.source_tri_height[src_idx], job.source_tri_role[src_idx], 4.0f, 0.0f};
-                    result.gpu_tri_vertex_id.push_back(job.source_tri_vertex_id[src_idx]);
-                }
+                const size_t base_id = result.gpu_tri_vertex_id.size();
+                result.gpu_tri_vertex_id.resize(base_id + triangles.triangles.size());
+                tbb::parallel_for(tbb::blocked_range<size_t>(0, triangles.triangles.size()),
+                    [&](const tbb::blocked_range<size_t>& range) {
+                        for (size_t i = range.begin(); i < range.end(); ++i) {
+                            const size_t src_idx = triangles.original_indices[i];
+                            triangles.triangles[i].a[3] = expanded.source_tri_tag_z[src_idx];
+                            triangles.triangles[i].b[3] = vertex_id_bits(uint32_t(expanded.source_tri_vertex_id[src_idx]));
+                            triangles.triangles[i].c[3] = expanded.source_tri_opacity[src_idx];
+                            triangles.shadings[i].albedo[3] = std::min(expanded.source_tri_opacity[src_idx], 1.0f);
+                            triangles.shadings[i].params = {expanded.source_tri_height[src_idx], expanded.source_tri_role[src_idx], 4.0f, 0.0f};
+                            result.gpu_tri_vertex_id[base_id + i] = expanded.source_tri_vertex_id[src_idx];
+                        }
+                    });
                 result.volume_blas.push_back(append_blas(triangles));
             }
         }
     } else {
-        for (auto& grp_data : job.volume_groups) {
+        for (auto& raw_group : job.raw_volume_groups) {
             if (cancel_token && cancel_token->load(std::memory_order_relaxed))
                 return {};
-            if (grp_data.triangles.empty())
+            if (raw_group.chunks.empty())
                 continue;
 
-            PathTraceGpuScene local_scene = build_path_trace_gpu_scene(grp_data.triangles, cancel_token.get());
-            grp_data.triangles.clear();
-            grp_data.triangles.shrink_to_fit();
+            size_t total_faces = 0;
+            for (const auto& chunk : raw_group.chunks)
+                total_faces += chunk.its.indices.size();
+            if (total_faces == 0)
+                continue;
+
+            std::vector<PathTraceTriangle> grp_triangles;
+            std::vector<uint32_t> grp_ext_ids;
+            grp_triangles.reserve(total_faces);
+            grp_ext_ids.reserve(total_faces);
+            for (auto& chunk : raw_group.chunks) {
+                if (!chunk.its.indices.empty() && !chunk.its.vertices.empty()) {
+                    append_path_trace_triangles(grp_triangles, chunk.its.vertices, chunk.its.indices, chunk.albedo, job.smooth_normals);
+                    grp_ext_ids.insert(grp_ext_ids.end(), chunk.its.indices.size(), chunk.extruder_id);
+                }
+                chunk.its.vertices.clear();
+                chunk.its.vertices.shrink_to_fit();
+                chunk.its.indices.clear();
+                chunk.its.indices.shrink_to_fit();
+            }
+            raw_group.chunks.clear();
+            raw_group.chunks.shrink_to_fit();
+            if (grp_triangles.empty())
+                continue;
+
+            PathTraceGpuScene local_scene = build_path_trace_gpu_scene(grp_triangles, cancel_token.get());
+            grp_triangles.clear();
+            grp_triangles.shrink_to_fit();
             if (local_scene.nodes.empty() || local_scene.triangles.empty())
                 continue;
 
@@ -739,7 +1029,7 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
             blas.tri_count = uint32_t(local_scene.triangles.size());
             blas.local_bounds_min = Vec3f(local_scene.nodes[0].bounds_min[0], local_scene.nodes[0].bounds_min[1], local_scene.nodes[0].bounds_min[2]);
             blas.local_bounds_max = Vec3f(local_scene.nodes[0].bounds_max[0], local_scene.nodes[0].bounds_max[1], local_scene.nodes[0].bounds_max[2]);
-            blas.part_key = grp_data.part_key;
+            blas.part_key = raw_group.part_key;
             blas.plate_idx = -1;
             result.volume_blas.push_back(blas);
 
@@ -748,18 +1038,23 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
             result.gpu_scene.shadings.insert(result.gpu_scene.shadings.end(), local_scene.shadings.begin(), local_scene.shadings.end());
             result.gpu_scene.normals.insert(result.gpu_scene.normals.end(), local_scene.normals.begin(), local_scene.normals.end());
 
-            for (size_t i = 0; i < local_scene.triangles.size(); ++i) {
-                const size_t orig_idx = size_t(local_scene.original_indices[i]);
-                const size_t ext_id = (orig_idx < grp_data.triangle_extruder_ids.size()) ? grp_data.triangle_extruder_ids[orig_idx] : 0;
-                result.gpu_tri_vertex_id.push_back(ext_id);
-                const size_t sh_idx = cur_tri_offset + i;
-                const size_t ext_idx = (ext_id > 0) ? (ext_id - 1) : 0;
-                const Vec3f rgb{result.gpu_scene.shadings[sh_idx].albedo[0], result.gpu_scene.shadings[sh_idx].albedo[1], result.gpu_scene.shadings[sh_idx].albedo[2]};
-                const float op = result.gpu_scene.shadings[sh_idx].albedo[3];
-                const int sss_mode = sss_mode_for_extruder(job.extruder_sss_families, ext_idx, op, rgb);
-                const float roughness = 0.35f;
-                result.gpu_scene.shadings[sh_idx].params[1] = roughness + float(sss_mode) * 2.0f;
-            }
+            const size_t base_id = result.gpu_tri_vertex_id.size();
+            result.gpu_tri_vertex_id.resize(base_id + local_scene.triangles.size());
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, local_scene.triangles.size()),
+                [&](const tbb::blocked_range<size_t>& range) {
+                    for (size_t i = range.begin(); i < range.end(); ++i) {
+                        const size_t orig_idx = size_t(local_scene.original_indices[i]);
+                        const size_t ext_id = (orig_idx < grp_ext_ids.size()) ? grp_ext_ids[orig_idx] : 0;
+                        result.gpu_tri_vertex_id[base_id + i] = ext_id;
+                        const size_t sh_idx = cur_tri_offset + i;
+                        const size_t ext_idx = (ext_id > 0) ? (ext_id - 1) : 0;
+                        const Vec3f rgb{result.gpu_scene.shadings[sh_idx].albedo[0], result.gpu_scene.shadings[sh_idx].albedo[1], result.gpu_scene.shadings[sh_idx].albedo[2]};
+                        const float op = result.gpu_scene.shadings[sh_idx].albedo[3];
+                        const int sss_mode = sss_mode_for_extruder(job.extruder_sss_families, ext_idx, op, rgb);
+                        const float roughness = 0.35f;
+                        result.gpu_scene.shadings[sh_idx].params[1] = roughness + float(sss_mode) * 2.0f;
+                    }
+                });
         }
     }
 
@@ -823,239 +1118,60 @@ void PathTraceRenderer::extract_preview_toolpaths(
     PartPlate* current_plate) const
 {
     if (m_canvas.m_gcode_viewer.has_data() && m_canvas.m_gcode_viewer.get_vertices_count() > 1) {
-        struct ToolpathSegment
-        {
-            Vec3f p0;
-            Vec3f p1;
-            float width;
-            float height;
-            size_t vertex_id;
-            libvgcode::EGCodeExtrusionRole role;
-            uint16_t extruder_id{0};
-        };
-        // A merged run takes a single color, so in these views it only spans moves that show the same.
-        const bool merge_by_color = view_colored_per_move(m_canvas.m_gcode_viewer.get_view_type());
-        std::vector<ToolpathSegment> segments;
         const size_t total_vertices = m_canvas.m_gcode_viewer.get_vertices_count();
-        segments.reserve(std::min<size_t>(500000, total_vertices * 2));
-        for (size_t i = 0; i + 1 < total_vertices; ++i) {
-            const libvgcode::PathVertex& curr = m_canvas.m_gcode_viewer.get_gcode_vertex_at(i);
-            const libvgcode::PathVertex& next = m_canvas.m_gcode_viewer.get_gcode_vertex_at(i + 1);
-            if (!curr.is_extrusion() || !next.is_extrusion() || next.width <= 0.0f || next.height <= 0.0f)
-                continue;
-            if (!m_canvas.m_gcode_viewer.is_extrusion_role_visible(next.role))
-                continue;
-            const float z_shift = 0.5f * next.height;
-            const Vec3f p0{curr.position[0], curr.position[1], curr.position[2] - z_shift};
-            const Vec3f p1{next.position[0], next.position[1], next.position[2] - z_shift};
-            const Vec3f delta = p1 - p0;
-            const float curr_len_sq = delta.squaredNorm();
-            if (curr_len_sq < 1e-8f)
-                continue;
-            const float curr_len = std::sqrt(curr_len_sq);
-            const float seg_max_len = max_segment_length(delta);
-
-            if (!segments.empty() && curr_len < seg_max_len) {
-                ToolpathSegment& prev = segments.back();
-                const libvgcode::PathVertex& prev_v = m_canvas.m_gcode_viewer.get_gcode_vertex_at(prev.vertex_id);
-                if (prev_v.extruder_id == next.extruder_id &&
-                    prev.role == next.role &&
-                    std::abs(prev.width - next.width) < 1e-3f &&
-                    std::abs(prev.height - next.height) < 1e-3f &&
-                    (prev.p1 - p0).squaredNorm() < 1e-6f) {
-                    const Vec3f prev_vec = prev.p1 - prev.p0;
-                    const float prev_len = prev_vec.norm();
-                    if (prev_len > 1e-5f && (prev_len + curr_len) <= seg_max_len) {
-                        const Vec3f prev_dir = prev_vec / prev_len;
-                        const Vec3f curr_dir = delta / curr_len;
-                        if (prev_dir.dot(curr_dir) > 0.99995f) {
-                            const Vec3f total_dir = (p1 - prev.p0).normalized();
-                            const float perp_dist_sq = ((prev.p1 - prev.p0) - (prev.p1 - prev.p0).dot(total_dir) * total_dir).squaredNorm();
-                            if (perp_dist_sq < 1e-6f &&
-                                (!merge_by_color || m_canvas.m_gcode_viewer.get_gcode_vertex_color(prev_v) == m_canvas.m_gcode_viewer.get_gcode_vertex_color(next))) {
-                                prev.p1 = p1;
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-            if (curr_len > seg_max_len) {
-                const int pieces = std::min(64, int(std::ceil(curr_len / seg_max_len)));
-                const Vec3f step = delta * (1.0f / float(pieces));
-                Vec3f sub_p0 = p0;
-                for (int p = 0; p < pieces; ++p) {
-                    const Vec3f sub_p1 = (p + 1 == pieces) ? p1 : (p0 + step * float(p + 1));
-                    segments.push_back(ToolpathSegment{sub_p0, sub_p1, next.width, next.height, i + 1, next.role, uint16_t(next.extruder_id)});
-                    sub_p0 = sub_p1;
-                }
-            } else {
-                segments.push_back(ToolpathSegment{p0, p1, next.width, next.height, i + 1, next.role, uint16_t(next.extruder_id)});
-            }
-        }
-        job.preview_beads.reserve(segments.size());
-        job.source_bead_vertex_id.reserve(segments.size());
-        job.source_bead_tag_z.reserve(segments.size());
-        job.source_bead_height.reserve(segments.size());
-        job.source_bead_role.reserve(segments.size());
-
-        for (const ToolpathSegment& seg : segments) {
-            const Vec4f def_lin = to_linear_albedo(0.75f, 0.77f, 0.80f, 1.0f);
-            float seg_opacity = 1.0f;
-            Vec3f seg_rgb{def_lin.x(), def_lin.y(), def_lin.z()};
-            if (seg.vertex_id != SIZE_MAX) {
-                const libvgcode::PathVertex& v = m_canvas.m_gcode_viewer.get_gcode_vertex_at(seg.vertex_id);
-                const libvgcode::Color c = m_canvas.m_gcode_viewer.get_gcode_vertex_color(v);
-                const uint8_t a = m_canvas.m_gcode_viewer.get_gcode_vertex_alpha(v);
-                const Vec4f lin = to_linear_albedo(float(c[0]) / 255.0f, float(c[1]) / 255.0f, float(c[2]) / 255.0f, float(a) / 255.0f);
-                seg_rgb = {lin.x(), lin.y(), lin.z()};
-                seg_opacity = lin.w();
-            }
-            const float roughness = 0.35f;
-            const size_t ext_idx = (seg.extruder_id > 0) ? size_t(seg.extruder_id - 1) : 0;
-            const int sss_mode = sss_mode_for_extruder(job.extruder_sss_families, ext_idx, seg_opacity, seg_rgb);
-
-            // A bead pressed onto the layer below, its segment at mid height. Ironing overlaps its
-            // own lines many times, and their flat tops make a flat surface; it lies a hair above the
-            // top surface it irons, so that the two never fight where they are level.
-            const Vec3f lift{0.0f, 0.0f, seg.role == libvgcode::EGCodeExtrusionRole::Ironing ? 1e-3f : 0.0f};
-            PathTraceBead bead;
-            bead.p0 = seg.p0 + lift;
-            bead.p1 = seg.p1 + lift;
-            bead.width = std::max(seg.width, 0.02f);
-            bead.height = std::max(seg.height, 0.02f);
-            bead.albedo = Vec4f{seg_rgb.x(), seg_rgb.y(), seg_rgb.z(), seg_opacity};
-            job.preview_beads.push_back(bead);
-            job.source_bead_vertex_id.push_back(seg.vertex_id);
-            job.source_bead_tag_z.push_back(seg.p0.z() + 0.5f * seg.height);
-            job.source_bead_height.push_back(seg.height);
-            job.source_bead_role.push_back(roughness + float(sss_mode) * 2.0f);
-        }
-
-        // The markers of the options the legend shows, which the rasterized preview draws as points:
-        // its double cones in the colors of the legend, half self-illuminated and casting no shadow
-        // in the shader. Several on one spot, as a retraction and its unretraction often are, nest,
-        // each a little smaller than the one before, rather than fight for the same surface.
-        std::array<bool, libvgcode::OPTION_TYPES_COUNT> marker_visible{};
-        std::array<Vec4f, libvgcode::OPTION_TYPES_COUNT> marker_albedo{};
-        std::array<float, libvgcode::OPTION_TYPES_COUNT> marker_scale{};
-        bool any_marker = false;
+        // Capture a self-contained snapshot of vertex geometry and legend-resolved colors on the
+        // GUI thread in parallel, then run segment merging and primitive generation off-thread.
+        job.raw_preview.merge_by_color = view_colored_per_move(m_canvas.m_gcode_viewer.get_view_type());
+        job.raw_preview.travels_visible = m_canvas.m_gcode_viewer.is_option_visible(libvgcode::EOptionType::Travels);
+        job.raw_preview.wipes_visible = m_canvas.m_gcode_viewer.is_option_visible(libvgcode::EOptionType::Wipes);
         for (size_t k = 0; k < PREVIEW_MARKER_OPTIONS.size(); ++k) {
             const size_t option = size_t(PREVIEW_MARKER_OPTIONS[k]);
-            marker_visible[option] = m_canvas.m_gcode_viewer.is_option_visible(PREVIEW_MARKER_OPTIONS[k]);
-            any_marker = any_marker || marker_visible[option];
+            job.raw_preview.marker_visible[option] = m_canvas.m_gcode_viewer.is_option_visible(PREVIEW_MARKER_OPTIONS[k]);
+            job.raw_preview.any_marker = job.raw_preview.any_marker || job.raw_preview.marker_visible[option];
             const ColorRGBA color = m_canvas.m_gcode_viewer.get_option_color(PREVIEW_MARKER_OPTIONS[k]);
-            marker_albedo[option] = to_linear_albedo(color.r(), color.g(), color.b(), 1.0f);
-            marker_scale[option] = 1.0f - 0.06f * float(k);
+            job.raw_preview.marker_albedo[option] = to_linear_albedo(color.r(), color.g(), color.b(), 1.0f);
+            job.raw_preview.marker_scale[option] = 1.0f - 0.06f * float(k);
         }
-        if (any_marker) {
-            for (size_t i = 0; i < total_vertices; ++i) {
-                const libvgcode::PathVertex& v = m_canvas.m_gcode_viewer.get_gcode_vertex_at(i);
-                if (!v.is_option())
-                    continue;
-                const size_t option = size_t(libvgcode::move_type_to_option(v.type));
-                if (option >= marker_visible.size() || !marker_visible[option])
-                    continue;
-                const Vec4f& marker_color = marker_albedo[option];
 
-                // The size, the place and the 16 sides of the rasterizer's marker (libvgcode's
-                // OptionTemplate scaled by its options shader).
-                const float h = (v.height > 0.01f ? v.height : 0.20f);
-                const float w = (v.width > 0.01f ? v.width : 0.45f);
-                // Beads reach half the width out at mid height: there, these markers are half a layer
-                // high, so that those of the layers of a wall join up into a band.
-                const float half_h = h * marker_scale[option];
-                const float r = w * marker_scale[option];
-                const Vec3f center{v.position[0], v.position[1], v.position[2] - 0.5f * h};
-                const Vec3f top = center + Vec3f(0.0f, 0.0f, half_h);
-                const Vec3f bot = center - Vec3f(0.0f, 0.0f, half_h);
-
-                const auto add_tri = [&](const Vec3f& pA, const Vec3f& pB, const Vec3f& pC) {
-                    PathTraceTriangle tri;
-                    tri.a = pA; tri.b = pB; tri.c = pC;
-                    tri.albedo = marker_color;
-                    job.preview_triangles.push_back(std::move(tri));
-                    job.source_tri_vertex_id.push_back(i);
-                    job.source_tri_tag_z.push_back(center.z());
-                    job.source_tri_height.push_back(h);
-                    job.source_tri_role.push_back(0.35f);
-                    job.source_tri_opacity.push_back(preview_overlay_opacity(v));
-                };
-
-                constexpr int sides = 16;
-                for (int s = 0; s < sides; ++s) {
-                    const float a0 = 2.0f * float(PI) * float(s) / float(sides);
-                    const float a1 = 2.0f * float(PI) * float(s + 1) / float(sides);
-                    const Vec3f p0 = center + Vec3f(r * std::cos(a0), r * std::sin(a0), 0.0f);
-                    const Vec3f p1 = center + Vec3f(r * std::cos(a1), r * std::sin(a1), 0.0f);
-                    add_tri(top, p0, p1);
-                    add_tri(bot, p1, p0);
+        job.raw_preview.vertices.resize(total_vertices);
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, total_vertices, 8192),
+            [&](const tbb::blocked_range<size_t>& range) {
+                for (size_t i = range.begin(); i < range.end(); ++i) {
+                    const libvgcode::PathVertex& v = m_canvas.m_gcode_viewer.get_gcode_vertex_at(i);
+                    BvhJob::RawPreviewVertex& out = job.raw_preview.vertices[i];
+                    out.position = Vec3f{v.position[0], v.position[1], v.position[2]};
+                    out.width = v.width;
+                    out.height = v.height;
+                    out.role = v.role;
+                    out.type = v.type;
+                    out.extruder_id = v.extruder_id;
+                    const bool is_ext = v.is_extrusion();
+                    const bool is_trv = v.is_travel();
+                    const bool is_opt = v.is_option();
+                    const bool is_wipe = v.is_wipe();
+                    uint8_t flags = 0;
+                    if (is_ext)
+                        flags |= RAW_EXTR;
+                    if (is_trv)
+                        flags |= RAW_TRAVEL;
+                    if (is_opt)
+                        flags |= RAW_OPTION;
+                    if (is_wipe)
+                        flags |= RAW_WIPE;
+                    if (is_ext && m_canvas.m_gcode_viewer.is_extrusion_role_visible(v.role))
+                        flags |= RAW_ROLE_VIS;
+                    out.flags = flags;
+                    if (is_ext || is_trv || is_wipe) {
+                        const libvgcode::Color c = m_canvas.m_gcode_viewer.get_gcode_vertex_color(v);
+                        const uint8_t a = is_ext ? m_canvas.m_gcode_viewer.get_gcode_vertex_alpha(v) : 255;
+                        out.rgba = {c[0], c[1], c[2], a};
+                    }
                 }
-            }
-        }
+            });
 
-        // The travels and wipes the legend shows, as the rasterized preview draws them: a line between
-        // two moves of the same kind, a diamond of libvgcode's default radius in section, reaching
-        // half of it past its ends, in the color libvgcode gives the move. They shade and stay out of
-        // the shadows as the markers do.
-        const bool travels_visible = m_canvas.m_gcode_viewer.is_option_visible(libvgcode::EOptionType::Travels);
-        const bool wipes_visible = m_canvas.m_gcode_viewer.is_option_visible(libvgcode::EOptionType::Wipes);
-        for (size_t i = 0; (travels_visible || wipes_visible) && i + 1 < total_vertices; ++i) {
-            const libvgcode::PathVertex& curr = m_canvas.m_gcode_viewer.get_gcode_vertex_at(i);
-            const libvgcode::PathVertex& next = m_canvas.m_gcode_viewer.get_gcode_vertex_at(i + 1);
-            if (curr.type != next.type || !((travels_visible && next.is_travel()) || (wipes_visible && next.is_wipe())))
-                continue;
-            const Vec3f p0{curr.position[0], curr.position[1], curr.position[2]};
-            const Vec3f p1{next.position[0], next.position[1], next.position[2]};
-            const Vec3f delta = p1 - p0;
-            const float len = delta.norm();
-            if (len < 1e-5f)
-                continue;
-            const float half = 0.5f * (next.is_travel() ? libvgcode::DEFAULT_TRAVELS_RADIUS_MM : libvgcode::DEFAULT_WIPES_RADIUS_MM);
-            const Vec3f dir = delta / len;
-            Vec3f right = dir.cross(Vec3f::UnitZ());
-            right = right.norm() > 1e-4f ? right.normalized() : Vec3f::UnitX();
-            const Vec3f wr = right * half;
-            const Vec3f wu = right.cross(dir) * half;
-            const libvgcode::Color color = m_canvas.m_gcode_viewer.get_gcode_vertex_color(next);
-            const Vec4f albedo = to_linear_albedo(float(color[0]) / 255.0f, float(color[1]) / 255.0f, float(color[2]) / 255.0f, 1.0f);
-            const float tag_z = std::max(p0.z(), p1.z());
-
-            const auto add_tri = [&](const Vec3f& pA, const Vec3f& pB, const Vec3f& pC) {
-                PathTraceTriangle tri;
-                tri.a = pA; tri.b = pB; tri.c = pC;
-                tri.albedo = albedo;
-                job.preview_triangles.push_back(std::move(tri));
-                job.source_tri_vertex_id.push_back(i + 1);
-                job.source_tri_tag_z.push_back(tag_z);
-                job.source_tri_height.push_back(2.0f * half);
-                job.source_tri_role.push_back(0.35f);
-                job.source_tri_opacity.push_back(preview_overlay_opacity(next));
-            };
-            const auto add_quad = [&](const Vec3f& p00, const Vec3f& p10, const Vec3f& p11, const Vec3f& p01) {
-                add_tri(p00, p10, p11);
-                add_tri(p00, p11, p01);
-            };
-
-            // Long lines in pieces, which keep the boxes of the BVH small, as for the extrusions.
-            const Vec3f start = p0 - dir * half;
-            const Vec3f end = p1 + dir * half;
-            const int pieces = std::min(64, int(std::ceil((len + 2.0f * half) / max_segment_length(delta))));
-            for (int p = 0; p < pieces; ++p) {
-                const Vec3f a = start + (end - start) * (float(p) / float(pieces));
-                const Vec3f b = start + (end - start) * (float(p + 1) / float(pieces));
-                add_quad(a + wr, b + wr, b + wu, a + wu);
-                add_quad(a + wu, b + wu, b - wr, a - wr);
-                add_quad(a - wr, b - wr, b - wu, a - wu);
-                add_quad(a - wu, b - wu, b + wr, a + wr);
-            }
-            add_quad(start + wr, start + wu, start - wr, start - wu);
-            add_quad(end + wu, end + wr, end - wu, end - wr);
-        }
+        if (plate_visible && current_plate != nullptr)
+            job.plate_groups.push_back({0, plate_triangles_for_pathtrace(*current_plate)});
     }
-
-    if ((!job.preview_beads.empty() || !job.preview_triangles.empty()) && plate_visible && current_plate != nullptr)
-        job.plate_groups.push_back({0, plate_triangles_for_pathtrace(*current_plate)});
 }
 
 void PathTraceRenderer::extract_prepare_volumes(
@@ -1067,11 +1183,11 @@ void PathTraceRenderer::extract_prepare_volumes(
     if (m_canvas.m_model == nullptr)
         return;
 
-    // The meshes shade as smoothly as the rasterized realistic view does.
-    const bool smooth_normals = wxGetApp().app_config != nullptr && wxGetApp().app_config->get_bool(SETTING_OPENGL_PHONG_SMOOTH_NORMALS);
+    // The meshes shade as smoothly as the rasterized realistic view does; record the raw meshes on
+    // the GUI thread and compute face/vertex normals asynchronously in build_scene_async().
+    job.smooth_normals = wxGetApp().app_config != nullptr && wxGetApp().app_config->get_bool(SETTING_OPENGL_PHONG_SMOOTH_NORMALS);
 
-    // A BLAS holds one part in its own coordinates, so that moving a part only moves its instance.
-    auto extract_volume_triangles = [&](const GLVolume* volume, std::vector<PathTraceTriangle>& out_triangles, std::vector<uint32_t>& out_ext_ids) {
+    auto collect_volume_chunks = [&](const GLVolume* volume, std::vector<BvhJob::RawMeshChunk>& out_chunks) {
         if (volume->is_wipe_tower) {
             const auto* wt = dynamic_cast<const GLWipeTowerVolume*>(volume);
             if (wt == nullptr)
@@ -1082,12 +1198,7 @@ void PathTraceRenderer::extract_prepare_volumes(
                 if (its.indices.empty())
                     continue;
                 const ColorRGBA& col = wt_colors[c];
-                append_path_trace_triangles(out_triangles,
-                                            its.vertices,
-                                            its.indices,
-                                            to_shown_albedo(col, col.a()),
-                                            smooth_normals);
-                out_ext_ids.insert(out_ext_ids.end(), its.indices.size(), 0u);
+                out_chunks.push_back({its, to_shown_albedo(col, col.a()), 0u});
             }
         } else {
             const int object_idx = volume->object_idx();
@@ -1109,20 +1220,18 @@ void PathTraceRenderer::extract_prepare_volumes(
                     if (its_per_color[color_idx].indices.empty())
                         continue;
                     const uint32_t ext_id = (color_idx == 0) ? base_ext_id : uint32_t(color_idx);
-                    append_path_trace_triangles(out_triangles,
-                                                its_per_color[color_idx].vertices,
-                                                its_per_color[color_idx].indices,
-                                                resolve_extruder_albedo(int(ext_id), volume, extruder_colors),
-                                                smooth_normals);
-                    out_ext_ids.insert(out_ext_ids.end(), its_per_color[color_idx].indices.size(), ext_id);
+                    out_chunks.push_back({
+                        std::move(its_per_color[color_idx]),
+                        resolve_extruder_albedo(int(ext_id), volume, extruder_colors),
+                        ext_id
+                    });
                 }
             } else {
-                append_path_trace_triangles(out_triangles,
-                                            model_volume->mesh().its.vertices,
-                                            model_volume->mesh().its.indices,
-                                            resolve_extruder_albedo(int(base_ext_id), volume, extruder_colors),
-                                            smooth_normals);
-                out_ext_ids.insert(out_ext_ids.end(), model_volume->mesh().its.indices.size(), base_ext_id);
+                out_chunks.push_back({
+                    model_volume->mesh().its,
+                    resolve_extruder_albedo(int(base_ext_id), volume, extruder_colors),
+                    base_ext_id
+                });
             }
         }
     };
@@ -1136,13 +1245,13 @@ void PathTraceRenderer::extract_prepare_volumes(
         const std::pair<size_t, size_t> part_key = pathtrace_part_key(*volume);
         if (!extracted_parts.insert(part_key).second)
             continue;
-        BvhJob::VolumeGroupTriangles group{part_key, {}, {}};
-        extract_volume_triangles(volume, group.triangles, group.triangle_extruder_ids);
-        if (!group.triangles.empty())
-            job.volume_groups.push_back(std::move(group));
+        BvhJob::RawVolumeGroup raw_group{part_key, {}};
+        collect_volume_chunks(volume, raw_group.chunks);
+        if (!raw_group.chunks.empty())
+            job.raw_volume_groups.push_back(std::move(raw_group));
     }
 
-    if (!job.volume_groups.empty() && plate_visible) {
+    if (!job.raw_volume_groups.empty() && plate_visible) {
         for (size_t p_idx = 0; p_idx < plate_list.get_plate_count(); ++p_idx) {
             const PartPlate* plate = plate_list.get_plate(int(p_idx));
             if (plate == nullptr)

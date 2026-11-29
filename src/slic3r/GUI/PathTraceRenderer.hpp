@@ -16,6 +16,8 @@
 #include "libslic3r/Color.hpp"
 #include "libslic3r/PathTracer.hpp"
 #include "libslic3r/Point.hpp"
+#include "libslic3r/TriangleMesh.hpp"
+#include "libvgcode/include/Types.hpp"
 
 namespace Slic3r {
 
@@ -228,27 +230,41 @@ private:
         // The colors the triangles are extracted with.
         size_t color_signature{0};
         bool is_preview{false};
+        bool smooth_normals{true};
         // Subsurface scattering family of each extruder's filament, read from the presets on the GUI thread.
         std::vector<int> extruder_sss_families;
-        // Toolpaths in Preview: one bead per segment, with its G-code vertex, the top of its layer,
-        // its layer height and its roughness plus twice its subsurface scattering mode.
-        std::vector<PathTraceBead> preview_beads;
-        std::vector<size_t> source_bead_vertex_id;
-        std::vector<float> source_bead_tag_z;
-        std::vector<float> source_bead_height;
-        std::vector<float> source_bead_role;
-        std::vector<PathTraceTriangle> preview_triangles;
-        std::vector<size_t> source_tri_vertex_id;
-        std::vector<float> source_tri_tag_z;
-        std::vector<float> source_tri_height;
-        std::vector<float> source_tri_role;
-        std::vector<float> source_tri_opacity;
-        struct VolumeGroupTriangles {
-            std::pair<size_t, size_t> part_key{0, 0};
-            std::vector<PathTraceTriangle> triangles;
-            std::vector<uint32_t> triangle_extruder_ids;
+        // Raw snapshots captured cheaply on the GUI thread and expanded asynchronously on the worker thread.
+        struct RawPreviewVertex {
+            Vec3f position{Vec3f::Zero()};
+            float width{0.0f};
+            float height{0.0f};
+            libvgcode::EGCodeExtrusionRole role{libvgcode::EGCodeExtrusionRole::None};
+            libvgcode::EMoveType type{libvgcode::EMoveType::Noop};
+            uint8_t extruder_id{0};
+            uint8_t flags{0}; // bit 0: extrusion, 1: travel, 2: option, 3: wipe, 4: role_visible
+            std::array<uint8_t, 4> rgba{0, 0, 0, 255};
         };
-        std::vector<VolumeGroupTriangles> volume_groups;
+        struct RawPreviewData {
+            bool merge_by_color{false};
+            bool any_marker{false};
+            bool travels_visible{false};
+            bool wipes_visible{false};
+            std::array<bool, libvgcode::OPTION_TYPES_COUNT> marker_visible{};
+            std::array<Vec4f, libvgcode::OPTION_TYPES_COUNT> marker_albedo{};
+            std::array<float, libvgcode::OPTION_TYPES_COUNT> marker_scale{};
+            std::vector<RawPreviewVertex> vertices;
+        };
+        RawPreviewData raw_preview;
+        struct RawMeshChunk {
+            indexed_triangle_set its;
+            Vec4f albedo{0.72f, 0.72f, 0.72f, 1.0f};
+            uint32_t extruder_id{1};
+        };
+        struct RawVolumeGroup {
+            std::pair<size_t, size_t> part_key{0, 0};
+            std::vector<RawMeshChunk> chunks;
+        };
+        std::vector<RawVolumeGroup> raw_volume_groups;
         struct PlateTriangles {
             int plate_idx{-1};
             std::vector<PathTraceTriangle> triangles;
