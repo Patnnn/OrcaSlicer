@@ -60,6 +60,7 @@
 #include "I18N.hpp"
 #include "ImGuiWrapper.hpp"
 #include "NotificationManager.hpp"
+#include "OpenGLManager.hpp"
 #include "PartPlate.hpp"
 #include "Plater.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmosManager.hpp"
@@ -652,7 +653,9 @@ bool pool_needs_realloc(const std::array<unsigned int, 2>& cur_size, uint32_t re
 
 bool PathTraceRenderer::is_available()
 {
-    if (!wxGetApp().is_gl_version_greater_or_equal_to(4, 3))
+    // Before OpenGLManager::init_gl() runs (e.g. during MainFrame startup), GLAD function pointers
+    // are still null and querying GL_VERSION through GLInfo::detect() would dereference nullptr.
+    if (!OpenGLManager::get_gl_info().is_detected() || !wxGetApp().is_gl_version_greater_or_equal_to(4, 3))
         return false;
     // A program that failed to build has no id.
     const std::array<GLShaderProgram*, 2> shaders = pathtrace_shaders();
@@ -875,17 +878,20 @@ void PathTraceRenderer::release_scene_only(bool gl_current)
 void PathTraceRenderer::release_scene(bool gl_current)
 {
     release_scene_only(gl_current);
-    if (!gl_current || is_chosen())
+    if (!gl_current)
+        return;
+    // Check the shared pool before querying is_chosen(): during startup Plater::on_config_change()
+    // calls reset_gcode_toolpaths() before GLAD is initialized, when no pool exists yet.
+    SharedImagePool* pool = find_shared_pool(m_shared_pool_key != nullptr ? m_shared_pool_key : static_cast<const void*>(m_canvas.m_context));
+    if (pool == nullptr || is_chosen())
         return;
     // Free hidden canvases' scenes as soon as path tracing is turned off instead of holding their
     // VRAM until those tabs are next visited.
-    if (SharedImagePool* pool = find_shared_pool(m_shared_pool_key)) {
-        const std::vector<PathTraceRenderer*> siblings = pool->renderers;
-        for (PathTraceRenderer* other : siblings) {
-            if (other != nullptr && other != this && !other->is_chosen() &&
-                (other->has_gpu_resources() || other->m_geom_signature != 0 || other->m_bvh_future.valid())) {
-                other->release_scene_only(true);
-            }
+    const std::vector<PathTraceRenderer*> siblings = pool->renderers;
+    for (PathTraceRenderer* other : siblings) {
+        if (other != nullptr && other != this && !other->is_chosen() &&
+            (other->has_gpu_resources() || other->m_geom_signature != 0 || other->m_bvh_future.valid())) {
+            other->release_scene_only(true);
         }
     }
 }
