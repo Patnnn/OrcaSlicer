@@ -2283,22 +2283,43 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
                 ++stride;
             }
 
+            // Fast GPUs finish a full sample well under the frame budget; pack multiple samples into
+            // one dispatch so frame intervals do not cap convergence at 60 samples per second.
+            constexpr uint32_t MAX_SAMPLES_PER_FRAME = 8u;
+            const uint32_t max_tile_samples = total_tiles * MAX_SAMPLES_PER_FRAME;
+
             if (m_gpu_ms_per_tile > 0.0f) {
                 // Grow smoothly, but cut back at once when over budget.
-                const uint32_t ideal_tiles = std::clamp(uint32_t(std::floor(quality.tile_budget_ms / std::max(0.05f, m_gpu_ms_per_tile))), 1u, total_tiles);
-                m_tiles_per_frame = ideal_tiles < m_tiles_per_frame
+                const float ms_per_tile = std::max(0.001f, m_gpu_ms_per_tile);
+                uint32_t ideal_tiles = std::clamp(uint32_t(std::floor(quality.tile_budget_ms / ms_per_tile)), 1u, max_tile_samples);
+                if (ideal_tiles > total_tiles) {
+                    // Leave a 20% headroom above 1 sample/frame for denoising and adaptive-sampling variance.
+                    const uint32_t multi_ideal = uint32_t(std::floor(0.8f * quality.tile_budget_ms / ms_per_tile));
+                    ideal_tiles = std::clamp(multi_ideal, total_tiles, max_tile_samples);
+                }
+                m_tiles_per_frame = ideal_tiles <= m_tiles_per_frame
                     ? ideal_tiles
-                    : std::clamp(uint32_t(std::lround(0.7f * m_tiles_per_frame + 0.3f * ideal_tiles)), 1u, total_tiles);
+                    : std::clamp(uint32_t(std::ceil(0.7f * float(m_tiles_per_frame) + 0.3f * float(ideal_tiles))), 1u, max_tile_samples);
+            }
+
+            uint32_t sample_count = 1u;
+            if (m_tile_cursor == 0u && m_gpu_samples > 1u && m_tiles_per_frame >= total_tiles) {
+                const uint32_t remaining = target_max_samples - m_gpu_samples;
+                sample_count = std::clamp(m_tiles_per_frame / total_tiles, 1u, std::min(remaining, MAX_SAMPLES_PER_FRAME));
+                const uint32_t adaptive_start = quality.cfg_max_samples / 8u + 1u;
+                if (quality.adaptive_error > 0.0f && m_gpu_samples < adaptive_start)
+                    sample_count = std::min(sample_count, adaptive_start - m_gpu_samples);
             }
 
             compute_shader->set_uniform("is_interactive_pass", false);
             compute_shader->set_uniform("sample_start", int(m_gpu_samples));
-            compute_shader->set_uniform("sample_count", 1);
+            compute_shader->set_uniform("sample_count", int(sample_count));
 
             glsafe(::glQueryCounter(m_gpu_timer_queries[2 * write_query_idx], GL_TIMESTAMP));
 
+            const uint32_t target_tiles = std::min(m_tiles_per_frame, total_tiles);
             uint32_t count = 0;
-            for (; count < m_tiles_per_frame && m_tile_cursor < total_tiles; ++count, ++m_tile_cursor) {
+            for (; count < target_tiles && m_tile_cursor < total_tiles; ++count, ++m_tile_cursor) {
                 const uint32_t tile_idx = (m_tile_cursor * stride) % total_tiles;
                 const uint32_t tx = tile_idx % tiles_x;
                 const uint32_t ty = tile_idx / tiles_x;
@@ -2312,13 +2333,13 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
                 glsafe(::glDispatchCompute((tw + 7u) / 8u, (th + 7u) / 8u, 1));
             }
 
-            m_gpu_timer_tiles[write_query_idx] = count;
+            m_gpu_timer_tiles[write_query_idx] = count * sample_count;
 
             glsafe(::glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT));
 
             if (m_tile_cursor >= total_tiles) {
                 m_tile_cursor = 0;
-                m_gpu_samples += 1;
+                m_gpu_samples += sample_count;
                 // The display only takes whole samples, so it never shows tiles at different sample counts.
                 resolve_full = true;
             }
