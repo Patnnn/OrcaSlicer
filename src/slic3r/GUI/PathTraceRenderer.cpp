@@ -2273,9 +2273,12 @@ bool PathTraceRenderer::choose_progressive_scale(uint32_t full_width, uint32_t f
     // In steps of 5%, and only on a clear change: a scale that changed from one camera position to the
     // next would change the sharpness of the image with it.
     const float stepped = std::floor(ideal * 20.0f + 1e-3f) / 20.0f;
-    if (stepped > m_progressive_scale - 0.075f && stepped < m_progressive_scale + 0.125f)
+    // Allow returning all the way to 100% once clearly below the budget: at 90% or 95%,
+    // m_progressive_scale + 0.125 exceeds 1.0 and would otherwise trap the scale below 100%.
+    const bool recover_full = m_progressive_scale < 1.0f && full_sample_ms <= target_sample_ms * 0.85f;
+    if (!recover_full && stepped > m_progressive_scale - 0.075f && stepped < m_progressive_scale + 0.125f)
         return false;
-    m_progressive_scale = stepped;
+    m_progressive_scale = recover_full ? 1.0f : stepped;
     return true;
 }
 
