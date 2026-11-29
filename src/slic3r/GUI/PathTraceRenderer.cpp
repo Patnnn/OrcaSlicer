@@ -236,6 +236,160 @@ bool upload_storage_buffer(unsigned int& buffer, size_t size, const void* data, 
     return gl_allocates([&]() { ::glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(size), data, usage); });
 }
 
+struct PackedMaterialKey {
+    uint32_t r{0};
+    uint32_t g{0};
+    uint32_t b{0};
+    uint32_t meta{0};
+
+    bool operator==(const PackedMaterialKey& o) const
+    {
+        return r == o.r && g == o.g && b == o.b && meta == o.meta;
+    }
+};
+
+uint32_t normalized_float_bits(float f)
+{
+    if (f == 0.0f)
+        return 0u;
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+float pack_shading_meta(float roughness, int sss_mode, bool is_marker)
+{
+    return roughness + 2.0f * float(sss_mode) + (is_marker ? 8.0f : 0.0f);
+}
+
+PackedMaterialKey make_material_key(const std::array<float, 4>& rgba_meta)
+{
+    return {
+        normalized_float_bits(rgba_meta[0]),
+        normalized_float_bits(rgba_meta[1]),
+        normalized_float_bits(rgba_meta[2]),
+        normalized_float_bits(rgba_meta[3])
+    };
+}
+
+// Open-addressed deduplicating palette builder with a 1-entry inline hot cache for runs of identical extrusions.
+class MaterialPaletteBuilder
+{
+public:
+    explicit MaterialPaletteBuilder(size_t initial_buckets = 1024) : m_slots(initial_buckets, UINT32_MAX) {}
+
+    uint32_t add(const std::array<float, 4>& rgba_meta)
+    {
+        const PackedMaterialKey k = make_material_key(rgba_meta);
+        if (m_has_last && k == m_last_key)
+            return m_last_id;
+        if (m_materials.size() * 2 >= m_slots.size())
+            rehash(m_slots.size() * 2);
+        const size_t mask = m_slots.size() - 1;
+        size_t pos = size_t(hash_key(k)) & mask;
+        while (m_slots[pos] != UINT32_MAX) {
+            const uint32_t existing = m_slots[pos];
+            if (m_keys[existing] == k) {
+                m_last_key = k;
+                m_last_id = existing;
+                m_has_last = true;
+                return existing;
+            }
+            pos = (pos + 1) & mask;
+        }
+        const uint32_t id = uint32_t(m_materials.size());
+        m_keys.push_back(k);
+        m_materials.push_back(rgba_meta);
+        m_slots[pos] = id;
+        m_last_key = k;
+        m_last_id = id;
+        m_has_last = true;
+        return id;
+    }
+
+    const std::vector<std::array<float, 4>>& materials() const { return m_materials; }
+    std::vector<std::array<float, 4>> take_materials() { return std::move(m_materials); }
+
+private:
+    static uint64_t hash_key(const PackedMaterialKey& k)
+    {
+        uint64_t h = uint64_t(k.r) * 0x9E3779B97F4A7C15ull ^ uint64_t(k.g) * 0xBF58476D1CE4E5B9ull;
+        h ^= uint64_t(k.b) * 0x94D049BB133111EBull ^ uint64_t(k.meta);
+        h ^= h >> 30;
+        return h;
+    }
+
+    void rehash(size_t new_cap)
+    {
+        m_slots.assign(new_cap, UINT32_MAX);
+        const size_t mask = new_cap - 1;
+        for (uint32_t i = 0; i < uint32_t(m_keys.size()); ++i) {
+            size_t pos = size_t(hash_key(m_keys[i])) & mask;
+            while (m_slots[pos] != UINT32_MAX)
+                pos = (pos + 1) & mask;
+            m_slots[pos] = i;
+        }
+    }
+
+    std::vector<uint32_t> m_slots;
+    std::vector<PackedMaterialKey> m_keys;
+    std::vector<std::array<float, 4>> m_materials;
+    PackedMaterialKey m_last_key{};
+    uint32_t m_last_id{0};
+    bool m_has_last{false};
+};
+
+// Deduplicates full 32-byte per-primitive Shading records in parallel into 16-byte unique material entries
+// plus 32-bit material IDs (4 B/prim instead of 32 B/prim).
+void build_material_palette_parallel(const std::vector<PathTraceGpuShading>& shadings,
+                                     std::vector<std::array<float, 4>>& materials,
+                                     std::vector<uint32_t>& indices)
+{
+    const size_t n = shadings.size();
+    materials.clear();
+    indices.resize(n);
+    if (n == 0)
+        return;
+
+    constexpr size_t CHUNK = 65536;
+    const size_t num_chunks = (n + CHUNK - 1) / CHUNK;
+    std::vector<MaterialPaletteBuilder> chunk_builders(num_chunks);
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, num_chunks),
+        [&](const tbb::blocked_range<size_t>& crange) {
+            for (size_t c = crange.begin(); c < crange.end(); ++c) {
+                const size_t beg = c * CHUNK;
+                const size_t end = std::min(n, beg + CHUNK);
+                MaterialPaletteBuilder& builder = chunk_builders[c];
+                for (size_t i = beg; i < end; ++i) {
+                    const PathTraceGpuShading& sh = shadings[i];
+                    const float meta = sh.params[1] + (sh.params[2] > 3.5f ? 8.0f : 0.0f);
+                    indices[i] = builder.add({ sh.albedo[0], sh.albedo[1], sh.albedo[2], meta });
+                }
+            }
+        });
+
+    MaterialPaletteBuilder global_builder(2048);
+    std::vector<std::vector<uint32_t>> remap(num_chunks);
+    for (size_t c = 0; c < num_chunks; ++c) {
+        const auto& local_mats = chunk_builders[c].materials();
+        remap[c].resize(local_mats.size());
+        for (size_t li = 0; li < local_mats.size(); ++li)
+            remap[c][li] = global_builder.add(local_mats[li]);
+    }
+    materials = global_builder.take_materials();
+
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, num_chunks),
+        [&](const tbb::blocked_range<size_t>& crange) {
+            for (size_t c = crange.begin(); c < crange.end(); ++c) {
+                const size_t beg = c * CHUNK;
+                const size_t end = std::min(n, beg + CHUNK);
+                const auto& r = remap[c];
+                for (size_t i = beg; i < end; ++i)
+                    indices[i] = r[indices[i]];
+            }
+        });
+}
+
 // Triangles of a plate's surface, tagged as the bed: the path tracer only bounces light off it, the
 // rasterizer draws it.
 std::vector<PathTraceTriangle> plate_triangles_for_pathtrace(const PartPlate& plate)
@@ -634,7 +788,7 @@ GLShaderProgram* PathTraceRenderer::filament_layers_shader()
 bool PathTraceRenderer::has_gpu_resources() const
 {
     return m_gpu_node_buffer != 0 || m_gpu_triangle_buffer != 0 ||
-           m_gpu_shading_buffer != 0 || m_gpu_normal_buffer != 0 ||
+           m_gpu_shading_buffer != 0 || m_gpu_material_buffer != 0 || m_gpu_normal_buffer != 0 ||
            m_gpu_instance_buffer != 0 || m_gpu_tlas_buffer != 0 ||
            m_gpu_display_image != 0 || m_gpu_trans_display_image != 0 ||
            m_gpu_timer_queries[0] != 0 || m_filament_layers_shader != nullptr;
@@ -647,21 +801,23 @@ void PathTraceRenderer::release_gl_resources()
     m_filament_layers_shader.reset();
     m_filament_layers_shader_failed = false;
     if (m_gpu_node_buffer != 0 || m_gpu_triangle_buffer != 0 ||
-        m_gpu_shading_buffer != 0 || m_gpu_instance_buffer != 0 ||
-        m_gpu_tlas_buffer != 0 || m_gpu_normal_buffer != 0) {
+        m_gpu_shading_buffer != 0 || m_gpu_material_buffer != 0 ||
+        m_gpu_instance_buffer != 0 || m_gpu_tlas_buffer != 0 || m_gpu_normal_buffer != 0) {
         const unsigned int buffers[] = {
             m_gpu_node_buffer,
             m_gpu_triangle_buffer,
             m_gpu_shading_buffer,
+            m_gpu_material_buffer,
             m_gpu_instance_buffer,
             m_gpu_tlas_buffer,
             m_gpu_normal_buffer
         };
-        glsafe(::glDeleteBuffers(6, buffers));
+        glsafe(::glDeleteBuffers(7, buffers));
         m_gpu_normal_buffer = 0;
         m_gpu_node_buffer = 0;
         m_gpu_triangle_buffer = 0;
         m_gpu_shading_buffer = 0;
+        m_gpu_material_buffer = 0;
         m_gpu_instance_buffer = 0;
         m_gpu_tlas_buffer = 0;
     }
@@ -753,6 +909,8 @@ bool PathTraceRenderer::evict_other_scenes()
 void PathTraceRenderer::free_cpu_scene()
 {
     m_gpu_scene = PathTraceGpuScene();
+    clear_and_shrink(m_gpu_materials);
+    clear_and_shrink(m_gpu_material_indices);
     clear_and_shrink(m_volume_blas);
     clear_and_shrink(m_gpu_tri_vertex_id);
 }
@@ -1271,6 +1429,8 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
     // through if the scene changed back meanwhile.
     if (cancel_token && cancel_token->load(std::memory_order_relaxed))
         return {};
+    build_material_palette_parallel(result.gpu_scene.shadings, result.gpu_materials, result.gpu_material_indices);
+    clear_and_shrink(result.gpu_scene.shadings);
     return result;
 }
 
@@ -1819,16 +1979,26 @@ bool PathTraceRenderer::give_up_on_scene(size_t geom_signature, const char* reas
 void PathTraceRenderer::update_scene_colors(const std::vector<ColorRGBA>& extruder_colors, const std::vector<int>& sss_families, size_t preview_color_signature)
 {
     bool any_opacity_changed = false;
+    MaterialPaletteBuilder builder(256);
+    std::vector<uint32_t> new_indices(m_gpu_material_indices.size(), 0u);
+    const auto preserve_slot = [&](size_t i) {
+        if (i < m_gpu_material_indices.size() && m_gpu_material_indices[i] < m_gpu_materials.size())
+            return builder.add(m_gpu_materials[m_gpu_material_indices[i]]);
+        return builder.add({0.0f, 0.0f, 0.0f, 0.35f});
+    };
+
     if (m_canvas.m_canvas_type == GLCanvas3D::ECanvasType::CanvasPreview) {
         for (size_t i = 0; i < m_gpu_scene.triangles.size(); ++i) {
             const size_t v_id = m_gpu_tri_vertex_id[i];
-            if (v_id == SIZE_MAX)
+            if (v_id == SIZE_MAX) {
+                new_indices[i] = preserve_slot(i);
                 continue;
+            }
             const libvgcode::PathVertex& v = m_canvas.m_gcode_viewer.get_gcode_vertex_at(v_id);
             const libvgcode::Color c = m_canvas.m_gcode_viewer.get_gcode_vertex_color(v);
             if (v.is_option() || v.is_travel() || v.is_wipe()) {
                 const Vec4f lin = to_linear_albedo(float(c[0]) / 255.0f, float(c[1]) / 255.0f, float(c[2]) / 255.0f, 1.0f);
-                m_gpu_scene.shadings[i].albedo = {lin.x(), lin.y(), lin.z(), 1.0f};
+                new_indices[i] = builder.add({lin.x(), lin.y(), lin.z(), pack_shading_meta(0.35f, 0, true)});
                 const float overlay_opacity = preview_overlay_opacity(v);
                 if (m_gpu_scene.triangles[i].c[3] != overlay_opacity) {
                     m_gpu_scene.triangles[i].c[3] = overlay_opacity;
@@ -1840,11 +2010,10 @@ void PathTraceRenderer::update_scene_colors(const std::vector<ColorRGBA>& extrud
             const float opacity = float(a) / 255.0f;
             const Vec3f albedo_rgb = {float(c[0]) / 255.0f, float(c[1]) / 255.0f, float(c[2]) / 255.0f};
             const Vec4f lin_albedo = to_linear_albedo(albedo_rgb.x(), albedo_rgb.y(), albedo_rgb.z(), opacity);
-            m_gpu_scene.shadings[i].albedo = {lin_albedo.x(), lin_albedo.y(), lin_albedo.z(), lin_albedo.w()};
             const float roughness = 0.35f;
             const size_t ext_idx = (v.extruder_id > 0) ? size_t(v.extruder_id - 1) : 0;
             const int sss_mode = sss_mode_for_extruder(sss_families, ext_idx, lin_albedo.w(), Vec3f{lin_albedo.x(), lin_albedo.y(), lin_albedo.z()});
-            m_gpu_scene.shadings[i].params[1] = roughness + float(sss_mode) * 2.0f;
+            new_indices[i] = builder.add({lin_albedo.x(), lin_albedo.y(), lin_albedo.z(), pack_shading_meta(roughness, sss_mode, false)});
             if (std::abs(m_gpu_scene.triangles[i].c[3] - lin_albedo.w()) > 1e-4f) {
                 m_gpu_scene.triangles[i].c[3] = lin_albedo.w();
                 any_opacity_changed = true;
@@ -1853,25 +2022,36 @@ void PathTraceRenderer::update_scene_colors(const std::vector<ColorRGBA>& extrud
     } else {
         for (size_t i = 0; i < m_gpu_scene.triangles.size(); ++i) {
             const size_t ext_id = m_gpu_tri_vertex_id[i];
-            if (ext_id == 0 || ext_id == SIZE_MAX)
+            if (ext_id == 0 || ext_id == SIZE_MAX) {
+                new_indices[i] = preserve_slot(i);
                 continue;
+            }
             const Vec4f lin_albedo = resolve_extruder_albedo(int(ext_id), nullptr, extruder_colors);
-            m_gpu_scene.shadings[i].albedo = {lin_albedo.x(), lin_albedo.y(), lin_albedo.z(), lin_albedo.w()};
             const float roughness = 0.35f;
             const size_t ext_idx = (ext_id > 0) ? (ext_id - 1) : 0;
             const int sss_mode = sss_mode_for_extruder(sss_families, ext_idx, lin_albedo.w(), Vec3f{lin_albedo.x(), lin_albedo.y(), lin_albedo.z()});
-            m_gpu_scene.shadings[i].params[1] = roughness + float(sss_mode) * 2.0f;
+            new_indices[i] = builder.add({lin_albedo.x(), lin_albedo.y(), lin_albedo.z(), pack_shading_meta(roughness, sss_mode, false)});
             if (std::abs(m_gpu_scene.triangles[i].c[3] - lin_albedo.w()) > 1e-4f) {
                 m_gpu_scene.triangles[i].c[3] = lin_albedo.w();
                 any_opacity_changed = true;
             }
         }
     }
+    m_gpu_materials = builder.take_materials();
+    m_gpu_material_indices = std::move(new_indices);
     if (m_gpu_shading_buffer != 0 && m_gpu_scene_signature == m_geom_signature) {
         glsafe(::glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_gpu_shading_buffer));
         glsafe(::glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
-                                 m_gpu_scene.shadings.size() * sizeof(PathTraceGpuShading),
-                                 m_gpu_scene.shadings.data()));
+                                 m_gpu_material_indices.size() * sizeof(uint32_t),
+                                 m_gpu_material_indices.data()));
+        if (m_gpu_material_buffer != 0) {
+            const std::array<float, 4> no_mat{0.0f, 0.0f, 0.0f, 0.0f};
+            glsafe(::glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_gpu_material_buffer));
+            glsafe(::glBufferData(GL_SHADER_STORAGE_BUFFER,
+                                  std::max(m_gpu_materials.size() * sizeof(std::array<float, 4>), size_t(16)),
+                                  m_gpu_materials.empty() ? no_mat.data() : m_gpu_materials.front().data(),
+                                  GL_DYNAMIC_DRAW));
+        }
         if (any_opacity_changed && m_gpu_triangle_buffer != 0) {
             glsafe(::glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_gpu_triangle_buffer));
             glsafe(::glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
@@ -1889,17 +2069,21 @@ bool PathTraceRenderer::upload_scene(size_t geom_signature)
     const auto bytes = [](const auto& buffer) { return buffer.size() * sizeof(buffer[0]); };
     GLint64 max_block_size = 0;
     glsafe(::glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &max_block_size));
-    const size_t largest_buffer = std::max({ bytes(scene.nodes), bytes(scene.triangles), bytes(scene.shadings), bytes(scene.normals) });
+    const size_t largest_buffer = std::max({ bytes(scene.nodes), bytes(scene.triangles), bytes(m_gpu_material_indices),
+                                             bytes(m_gpu_materials), bytes(scene.normals) });
     if (max_block_size > 0 && largest_buffer > size_t(max_block_size))
         return give_up_on_scene(geom_signature, "the scene exceeds the largest shader storage block of this GPU");
 
     // Without shading normals the binding still needs a buffer, which the shader never reads.
     const PathTraceGpuNormals no_normals{};
+    const std::array<float, 4> no_mat{0.0f, 0.0f, 0.0f, 0.0f};
     const auto try_upload = [&]() {
         const bool ok =
             upload_storage_buffer(m_gpu_node_buffer, bytes(scene.nodes), scene.nodes.data(), GL_STATIC_DRAW) &&
             upload_storage_buffer(m_gpu_triangle_buffer, bytes(scene.triangles), scene.triangles.data(), GL_DYNAMIC_DRAW) &&
-            upload_storage_buffer(m_gpu_shading_buffer, bytes(scene.shadings), scene.shadings.data(), GL_DYNAMIC_DRAW) &&
+            upload_storage_buffer(m_gpu_shading_buffer, bytes(m_gpu_material_indices), m_gpu_material_indices.data(), GL_DYNAMIC_DRAW) &&
+            upload_storage_buffer(m_gpu_material_buffer, std::max(bytes(m_gpu_materials), sizeof(no_mat)),
+                                  m_gpu_materials.empty() ? no_mat.data() : m_gpu_materials.front().data(), GL_DYNAMIC_DRAW) &&
             upload_storage_buffer(m_gpu_normal_buffer, std::max(bytes(scene.normals), sizeof(PathTraceGpuNormals)),
                                   scene.normals.empty() ? no_normals.data() : scene.normals.front().data(), GL_STATIC_DRAW);
         glsafe(::glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0));
@@ -1910,7 +2094,7 @@ bool PathTraceRenderer::upload_scene(size_t geom_signature)
 
     m_gpu_scene_signature = m_geom_signature;
     m_gpu_has_vertex_normals = !scene.normals.empty() && scene.normals.size() == scene.triangles.size();
-    // Unlike the triangles and shadings, which color changes rewrite, these are only uploaded.
+    // Unlike triangles, material indices and palette entries, which color changes rewrite, these are only uploaded.
     clear_and_shrink(m_gpu_scene.nodes);
     clear_and_shrink(m_gpu_scene.normals);
     clear_and_shrink(m_gpu_scene.original_indices);
@@ -2274,6 +2458,8 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             }
             if (result.geom_signature == geom_signature) {
                 m_gpu_scene = std::move(result.gpu_scene);
+                m_gpu_materials = std::move(result.gpu_materials);
+                m_gpu_material_indices = std::move(result.gpu_material_indices);
                 m_volume_blas = std::move(result.volume_blas);
                 m_gpu_tri_vertex_id = std::move(result.gpu_tri_vertex_id);
                 m_geom_signature = geom_signature;
@@ -2563,6 +2749,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_gpu_shading_buffer));
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_gpu_normal_buffer));
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_gpu_tlas_buffer));
+        glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, m_gpu_material_buffer));
 
         if (m_gpu_timer_queries[0] == 0) {
             glsafe(::glGenQueries(GLsizei(m_gpu_timer_queries.size()), m_gpu_timer_queries.data()));
@@ -2794,6 +2981,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, 0));
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, 0));
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, 0));
+        glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, 0));
         glsafe(::glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F));
         glsafe(::glBindImageTexture(1, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA16F));
         glsafe(::glBindImageTexture(2, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F));
