@@ -365,6 +365,135 @@ void close_shader_notification(NotificationType type)
     }
 }
 
+// Per-OpenGL-context working image pool shared between canvases (Prepare and Preview), so only
+// the two resolved display images stay per canvas while accumulation, denoiser, interactive and
+// reprojection buffers exist once in VRAM.
+struct SharedImagePool {
+    unsigned int accumulation_image{0};
+    unsigned int trans_accumulation_image{0};
+    unsigned int aux_normal_depth_image{0};
+    unsigned int aux_albedo_image{0};
+    unsigned int moment_image{0};
+    std::array<unsigned int, 4> denoise_images{0, 0, 0, 0};
+    std::array<unsigned int, 2> full_size{0, 0};
+
+    unsigned int interactive_display_image{0};
+    unsigned int interactive_trans_display_image{0};
+    std::array<unsigned int, 4> history_images{0, 0, 0, 0};
+    std::array<unsigned int, 2> interactive_size{0, 0};
+
+    const PathTraceRenderer* owner{nullptr};
+    std::vector<PathTraceRenderer*> renderers;
+    std::vector<const PathTraceRenderer*> active_users;
+
+    void release_full_gl_resources()
+    {
+        for (unsigned int* tex : { &accumulation_image, &trans_accumulation_image,
+                                   &aux_normal_depth_image, &aux_albedo_image, &moment_image,
+                                   &denoise_images[0], &denoise_images[1],
+                                   &denoise_images[2], &denoise_images[3] }) {
+            if (*tex != 0) {
+                glsafe(::glDeleteTextures(1, tex));
+                *tex = 0;
+            }
+        }
+        full_size = {0, 0};
+        owner = nullptr;
+    }
+
+    void release_interactive_gl_resources()
+    {
+        for (unsigned int* tex : { &interactive_display_image, &interactive_trans_display_image,
+                                   &history_images[0], &history_images[1],
+                                   &history_images[2], &history_images[3] }) {
+            if (*tex != 0) {
+                glsafe(::glDeleteTextures(1, tex));
+                *tex = 0;
+            }
+        }
+        interactive_size = {0, 0};
+        owner = nullptr;
+    }
+
+    void release_gl_resources()
+    {
+        release_full_gl_resources();
+        release_interactive_gl_resources();
+    }
+};
+
+std::vector<std::pair<const void*, SharedImagePool>>& shared_image_pools()
+{
+    static auto* pools = new std::vector<std::pair<const void*, SharedImagePool>>();
+    return *pools;
+}
+
+SharedImagePool* find_shared_pool(const void* key)
+{
+    if (key == nullptr)
+        return nullptr;
+    for (auto& [k, pool] : shared_image_pools()) {
+        if (k == key)
+            return &pool;
+    }
+    return nullptr;
+}
+
+SharedImagePool* register_renderer_in_pool(const void* key, PathTraceRenderer* renderer)
+{
+    if (key == nullptr || renderer == nullptr)
+        return nullptr;
+    auto& pools = shared_image_pools();
+    SharedImagePool* found = find_shared_pool(key);
+    if (found == nullptr) {
+        pools.emplace_back(key, SharedImagePool{});
+        found = &pools.back().second;
+    }
+    if (std::find(found->renderers.begin(), found->renderers.end(), renderer) == found->renderers.end())
+        found->renderers.push_back(renderer);
+    return found;
+}
+
+void unregister_renderer_from_pool(const void* key, const PathTraceRenderer* renderer)
+{
+    if (key == nullptr || renderer == nullptr)
+        return;
+    auto& pools = shared_image_pools();
+    for (size_t i = 0; i < pools.size(); ++i) {
+        if (pools[i].first != key)
+            continue;
+        SharedImagePool& pool = pools[i].second;
+        if (pool.owner == renderer)
+            pool.owner = nullptr;
+        pool.active_users.erase(std::remove(pool.active_users.begin(), pool.active_users.end(), renderer), pool.active_users.end());
+        pool.renderers.erase(std::remove(pool.renderers.begin(), pool.renderers.end(), renderer), pool.renderers.end());
+        if (pool.renderers.empty())
+            pools.erase(pools.begin() + std::ptrdiff_t(i));
+        return;
+    }
+}
+
+bool allocate_texture_2d(unsigned int& tex, uint32_t width, uint32_t height, GLint internal_format, GLenum type, GLint filter)
+{
+    if (tex == 0)
+        glsafe(::glGenTextures(1, &tex));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, tex));
+    glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter));
+    glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter));
+    glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+    glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+    return gl_allocates([&]() {
+        ::glTexImage2D(GL_TEXTURE_2D, 0, internal_format, GLsizei(width), GLsizei(height), 0, GL_RGBA, type, nullptr);
+    });
+}
+
+bool pool_needs_realloc(const std::array<unsigned int, 2>& cur_size, uint32_t req_w, uint32_t req_h)
+{
+    return cur_size[0] == 0 || cur_size[1] == 0 ||
+           cur_size[0] < req_w || cur_size[1] < req_h ||
+           cur_size[0] > req_w + req_w / 4u || cur_size[1] > req_h + req_h / 4u;
+}
+
 } // namespace
 
 bool PathTraceRenderer::is_available()
@@ -464,6 +593,7 @@ PathTraceRenderer::PathTraceRenderer(GLCanvas3D& canvas) : m_canvas(canvas) {}
 
 PathTraceRenderer::~PathTraceRenderer()
 {
+    unregister_renderer_from_pool(m_shared_pool_key, this);
     // Without a current OpenGL context release_gl_resources() was not called, and the program is left to
     // the context, as the other GL objects are.
     (void) m_filament_layers_shader.release();
@@ -501,6 +631,15 @@ GLShaderProgram* PathTraceRenderer::filament_layers_shader()
     return m_filament_layers_shader.get();
 }
 
+bool PathTraceRenderer::has_gpu_resources() const
+{
+    return m_gpu_node_buffer != 0 || m_gpu_triangle_buffer != 0 ||
+           m_gpu_shading_buffer != 0 || m_gpu_normal_buffer != 0 ||
+           m_gpu_instance_buffer != 0 || m_gpu_tlas_buffer != 0 ||
+           m_gpu_display_image != 0 || m_gpu_trans_display_image != 0 ||
+           m_gpu_timer_queries[0] != 0 || m_filament_layers_shader != nullptr;
+}
+
 void PathTraceRenderer::release_gl_resources()
 {
     if (m_filament_layers_shader != nullptr && m_filament_layers_shader->is_building())
@@ -526,40 +665,29 @@ void PathTraceRenderer::release_gl_resources()
         m_gpu_instance_buffer = 0;
         m_gpu_tlas_buffer = 0;
     }
-    if (m_gpu_accumulation_image != 0) {
-        glsafe(::glDeleteTextures(1, &m_gpu_accumulation_image));
-        m_gpu_accumulation_image = 0;
-    }
     if (m_gpu_display_image != 0) {
         glsafe(::glDeleteTextures(1, &m_gpu_display_image));
         m_gpu_display_image = 0;
-    }
-    if (m_gpu_trans_accumulation_image != 0) {
-        glsafe(::glDeleteTextures(1, &m_gpu_trans_accumulation_image));
-        m_gpu_trans_accumulation_image = 0;
     }
     if (m_gpu_trans_display_image != 0) {
         glsafe(::glDeleteTextures(1, &m_gpu_trans_display_image));
         m_gpu_trans_display_image = 0;
     }
-    for (unsigned int* tex : { &m_gpu_aux_normal_depth_image, &m_gpu_aux_albedo_image, &m_gpu_moment_image,
-                               &m_gpu_denoise_images[0], &m_gpu_denoise_images[1],
-                               &m_gpu_denoise_images[2], &m_gpu_denoise_images[3],
-                               &m_gpu_interactive_display_image, &m_gpu_interactive_trans_display_image,
-                               &m_gpu_history_images[0], &m_gpu_history_images[1], &m_gpu_history_images[2],
-                               &m_gpu_history_images[3] }) {
-        if (*tex != 0) {
-            glsafe(::glDeleteTextures(1, tex));
-            *tex = 0;
-        }
-    }
     m_gpu_image_size = {0, 0};
     m_gpu_interactive_size = {0, 0};
+    m_gpu_display_size = {0, 0};
     if (m_gpu_timer_queries[0] != 0) {
         glsafe(::glDeleteQueries(GLsizei(m_gpu_timer_queries.size()), m_gpu_timer_queries.data()));
         m_gpu_timer_queries = {0, 0, 0, 0};
         m_gpu_timer_query_in_flight[0] = false;
         m_gpu_timer_query_in_flight[1] = false;
+    }
+    if (SharedImagePool* pool = find_shared_pool(m_shared_pool_key)) {
+        if (pool->owner == this)
+            pool->owner = nullptr;
+        pool->active_users.erase(std::remove(pool->active_users.begin(), pool->active_users.end(), this), pool->active_users.end());
+        if (pool->active_users.empty())
+            pool->release_gl_resources();
     }
     forget_uploads();
 }
@@ -574,7 +702,7 @@ void PathTraceRenderer::forget_uploads()
     reset_accumulation();
 }
 
-void PathTraceRenderer::release_scene(bool gl_current)
+void PathTraceRenderer::release_scene_only(bool gl_current)
 {
     stop_worker();
     m_bvh_future = std::future<SceneBuildResult>();
@@ -586,6 +714,40 @@ void PathTraceRenderer::release_scene(bool gl_current)
     free_cpu_scene();
     m_geom_signature = 0;
     m_preview_color_signature = 0;
+}
+
+void PathTraceRenderer::release_scene(bool gl_current)
+{
+    release_scene_only(gl_current);
+    if (!gl_current || is_chosen())
+        return;
+    // Free hidden canvases' scenes as soon as path tracing is turned off instead of holding their
+    // VRAM until those tabs are next visited.
+    if (SharedImagePool* pool = find_shared_pool(m_shared_pool_key)) {
+        const std::vector<PathTraceRenderer*> siblings = pool->renderers;
+        for (PathTraceRenderer* other : siblings) {
+            if (other != nullptr && other != this && !other->is_chosen() &&
+                (other->has_gpu_resources() || other->m_geom_signature != 0 || other->m_bvh_future.valid())) {
+                other->release_scene_only(true);
+            }
+        }
+    }
+}
+
+bool PathTraceRenderer::evict_other_scenes()
+{
+    SharedImagePool* pool = find_shared_pool(m_shared_pool_key);
+    if (pool == nullptr)
+        return false;
+    bool evicted = false;
+    const std::vector<PathTraceRenderer*> siblings = pool->renderers;
+    for (PathTraceRenderer* other : siblings) {
+        if (other != nullptr && other != this && other->has_gpu_resources()) {
+            other->release_scene_only(true);
+            evicted = true;
+        }
+    }
+    return evicted;
 }
 
 void PathTraceRenderer::free_cpu_scene()
@@ -1478,14 +1640,16 @@ void PathTraceRenderer::update_instances_and_tlas(size_t transform_signature)
 
 void PathTraceRenderer::render_composite(const std::function<void()>& draw_under)
 {
+    SharedImagePool* pool = find_shared_pool(m_shared_pool_key);
     // The interactive image stays on screen until the first full resolution sample is complete. One
     // started again at another scale keeps the image of the last.
-    const bool show_interactive = m_gpu_display_size[0] == 0 && m_gpu_interactive_size[0] > 0;
-    const unsigned int color_tex = show_interactive ? m_gpu_interactive_display_image : m_gpu_display_image;
-    const unsigned int bed_tex = show_interactive ? m_gpu_interactive_trans_display_image : m_gpu_trans_display_image;
+    const bool show_interactive = m_gpu_display_size[0] == 0 && m_gpu_interactive_size[0] > 0 && pool != nullptr && pool->owner == this;
+    const unsigned int color_tex = show_interactive ? pool->interactive_display_image : m_gpu_display_image;
+    const unsigned int bed_tex = show_interactive ? pool->interactive_trans_display_image : m_gpu_trans_display_image;
     const std::array<unsigned int, 2>& size = show_interactive ? m_gpu_interactive_size : m_gpu_display_size;
-    const float u = float(size[0]) / float(std::max(1u, m_gpu_image_size[0]));
-    const float v = float(size[1]) / float(std::max(1u, m_gpu_image_size[1]));
+    const std::array<unsigned int, 2>& tex_extent = show_interactive ? pool->interactive_size : m_gpu_image_size;
+    const float u = float(size[0]) / float(std::max(1u, tex_extent[0]));
+    const float v = float(size[1]) / float(std::max(1u, tex_extent[1]));
 
     glsafe(::glDisable(GL_DEPTH_TEST));
     // Pass 1: modulate the rasterized bed by the path traced irradiance ratio. The texture holds
@@ -1513,6 +1677,9 @@ void PathTraceRenderer::render_composite(const std::function<void()>& draw_under
 
 void PathTraceRenderer::resolve_image(GLShaderProgram& shader, bool interactive, uint32_t width, uint32_t height, uint32_t samples)
 {
+    SharedImagePool* pool = find_shared_pool(m_shared_pool_key);
+    if (pool == nullptr)
+        return;
     // Progressive images follow the variance of each pixel, which limits the filter by itself: it
     // blends what is still noisy and leaves converged edges and texture alone. Interactive frames do
     // not keep that variance and are filtered at full strength, and so is the first progressive
@@ -1525,17 +1692,17 @@ void PathTraceRenderer::resolve_image(GLShaderProgram& shader, bool interactive,
     // Steps 1, 2 and 4: a step of 8 leaves blocks around sharp highlights.
     const int passes = 3;
 
-    const std::array<unsigned int, 4> inputs = { m_gpu_accumulation_image, m_gpu_trans_accumulation_image,
-                                                 m_gpu_aux_normal_depth_image, m_gpu_aux_albedo_image };
+    const std::array<unsigned int, 4> inputs = { pool->accumulation_image, pool->trans_accumulation_image,
+                                                 pool->aux_normal_depth_image, pool->aux_albedo_image };
     for (size_t i = 0; i < inputs.size(); ++i) {
         glsafe(::glActiveTexture(GL_TEXTURE0 + GLenum(i)));
         glsafe(::glBindTexture(GL_TEXTURE_2D, inputs[i]));
     }
     glsafe(::glActiveTexture(GL_TEXTURE6));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, m_gpu_moment_image));
-    glsafe(::glBindImageTexture(2, interactive ? m_gpu_interactive_display_image : m_gpu_display_image,
+    glsafe(::glBindTexture(GL_TEXTURE_2D, pool->moment_image));
+    glsafe(::glBindImageTexture(2, interactive ? pool->interactive_display_image : m_gpu_display_image,
                                 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8));
-    glsafe(::glBindImageTexture(3, interactive ? m_gpu_interactive_trans_display_image : m_gpu_trans_display_image,
+    glsafe(::glBindImageTexture(3, interactive ? pool->interactive_trans_display_image : m_gpu_trans_display_image,
                                 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8));
 
     shader.start_using();
@@ -1555,11 +1722,11 @@ void PathTraceRenderer::resolve_image(GLShaderProgram& shader, bool interactive,
         const size_t out_set = size_t(pass % 2);
         const size_t in_set = 1 - out_set;
         glsafe(::glActiveTexture(GL_TEXTURE4));
-        glsafe(::glBindTexture(GL_TEXTURE_2D, m_gpu_denoise_images[in_set]));
+        glsafe(::glBindTexture(GL_TEXTURE_2D, pool->denoise_images[in_set]));
         glsafe(::glActiveTexture(GL_TEXTURE5));
-        glsafe(::glBindTexture(GL_TEXTURE_2D, m_gpu_denoise_images[2 + in_set]));
-        glsafe(::glBindImageTexture(0, m_gpu_denoise_images[out_set], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F));
-        glsafe(::glBindImageTexture(1, m_gpu_denoise_images[2 + out_set], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F));
+        glsafe(::glBindTexture(GL_TEXTURE_2D, pool->denoise_images[2 + in_set]));
+        glsafe(::glBindImageTexture(0, pool->denoise_images[out_set], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F));
+        glsafe(::glBindImageTexture(1, pool->denoise_images[2 + out_set], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F));
         shader.set_uniform("step_size", passes == 1 ? 0 : (1 << pass));
         shader.set_uniform("first_pass", pass == 0);
         shader.set_uniform("final_pass", pass == passes - 1);
@@ -1728,14 +1895,17 @@ bool PathTraceRenderer::upload_scene(size_t geom_signature)
 
     // Without shading normals the binding still needs a buffer, which the shader never reads.
     const PathTraceGpuNormals no_normals{};
-    const bool uploaded =
-        upload_storage_buffer(m_gpu_node_buffer, bytes(scene.nodes), scene.nodes.data(), GL_STATIC_DRAW) &&
-        upload_storage_buffer(m_gpu_triangle_buffer, bytes(scene.triangles), scene.triangles.data(), GL_DYNAMIC_DRAW) &&
-        upload_storage_buffer(m_gpu_shading_buffer, bytes(scene.shadings), scene.shadings.data(), GL_DYNAMIC_DRAW) &&
-        upload_storage_buffer(m_gpu_normal_buffer, std::max(bytes(scene.normals), sizeof(PathTraceGpuNormals)),
-                              scene.normals.empty() ? no_normals.data() : scene.normals.front().data(), GL_STATIC_DRAW);
-    glsafe(::glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0));
-    if (!uploaded)
+    const auto try_upload = [&]() {
+        const bool ok =
+            upload_storage_buffer(m_gpu_node_buffer, bytes(scene.nodes), scene.nodes.data(), GL_STATIC_DRAW) &&
+            upload_storage_buffer(m_gpu_triangle_buffer, bytes(scene.triangles), scene.triangles.data(), GL_DYNAMIC_DRAW) &&
+            upload_storage_buffer(m_gpu_shading_buffer, bytes(scene.shadings), scene.shadings.data(), GL_DYNAMIC_DRAW) &&
+            upload_storage_buffer(m_gpu_normal_buffer, std::max(bytes(scene.normals), sizeof(PathTraceGpuNormals)),
+                                  scene.normals.empty() ? no_normals.data() : scene.normals.front().data(), GL_STATIC_DRAW);
+        glsafe(::glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0));
+        return ok;
+    };
+    if (!try_upload() && (!evict_other_scenes() || !try_upload()))
         return give_up_on_scene(geom_signature, "out of GPU memory for the scene");
 
     m_gpu_scene_signature = m_geom_signature;
@@ -1747,45 +1917,105 @@ bool PathTraceRenderer::upload_scene(size_t geom_signature)
     return true;
 }
 
-bool PathTraceRenderer::allocate_images(uint32_t full_width, uint32_t full_height, size_t geom_signature)
+bool PathTraceRenderer::allocate_display_images(uint32_t full_width, uint32_t full_height, size_t geom_signature)
 {
-    bool images_allocated = true;
-    const auto allocate_image = [full_width, full_height, &images_allocated](unsigned int& tex, GLint internal_format, GLenum type, GLint filter) {
-        if (tex == 0)
-            glsafe(::glGenTextures(1, &tex));
-        glsafe(::glBindTexture(GL_TEXTURE_2D, tex));
-        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter));
-        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter));
-        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
-        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
-        images_allocated = gl_allocates([&]() {
-            ::glTexImage2D(GL_TEXTURE_2D, 0, internal_format, GLsizei(full_width), GLsizei(full_height), 0, GL_RGBA, type, nullptr);
-        }) && images_allocated;
+    const auto try_alloc = [&]() {
+        glsafe(::glActiveTexture(GL_TEXTURE0));
+        const bool ok =
+            allocate_texture_2d(m_gpu_display_image, full_width, full_height, GL_RGBA8, GL_UNSIGNED_BYTE, GL_LINEAR) &&
+            allocate_texture_2d(m_gpu_trans_display_image, full_width, full_height, GL_RGBA8, GL_UNSIGNED_BYTE, GL_LINEAR);
+        glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
+        return ok;
     };
-    glsafe(::glActiveTexture(GL_TEXTURE0));
-    allocate_image(m_gpu_accumulation_image, GL_RGBA32F, GL_FLOAT, GL_NEAREST);
-    allocate_image(m_gpu_trans_accumulation_image, GL_RGBA32F, GL_FLOAT, GL_NEAREST);
-    allocate_image(m_gpu_aux_normal_depth_image, GL_RGBA16F, GL_FLOAT, GL_NEAREST);
-    allocate_image(m_gpu_aux_albedo_image, GL_RGBA8, GL_UNSIGNED_BYTE, GL_NEAREST);
-    allocate_image(m_gpu_moment_image, GL_RG32F, GL_FLOAT, GL_NEAREST);
-    for (unsigned int& tex : m_gpu_denoise_images)
-        allocate_image(tex, GL_RGBA16F, GL_FLOAT, GL_NEAREST);
-    allocate_image(m_gpu_display_image, GL_RGBA8, GL_UNSIGNED_BYTE, GL_LINEAR);
-    allocate_image(m_gpu_trans_display_image, GL_RGBA8, GL_UNSIGNED_BYTE, GL_LINEAR);
-    allocate_image(m_gpu_interactive_display_image, GL_RGBA8, GL_UNSIGNED_BYTE, GL_LINEAR);
-    allocate_image(m_gpu_interactive_trans_display_image, GL_RGBA8, GL_UNSIGNED_BYTE, GL_LINEAR);
-    allocate_image(m_gpu_history_images[0], GL_RGBA32F, GL_FLOAT, GL_NEAREST);
-    allocate_image(m_gpu_history_images[1], GL_RGBA32F, GL_FLOAT, GL_NEAREST);
-    allocate_image(m_gpu_history_images[2], GL_RGBA16F, GL_FLOAT, GL_NEAREST);
-    allocate_image(m_gpu_history_images[3], GL_RGBA8, GL_UNSIGNED_BYTE, GL_NEAREST);
-    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
-    if (!images_allocated)
+    if (!try_alloc() && (!evict_other_scenes() || !try_alloc()))
         return give_up_on_scene(geom_signature, "out of GPU memory for the images");
 
     m_gpu_image_size = {full_width, full_height};
     m_gpu_interactive_size = {0, 0};
     m_history.valid = false;
     reset_accumulation();
+    return true;
+}
+
+bool PathTraceRenderer::acquire_shared_images(uint32_t full_width, uint32_t full_height,
+                                              uint32_t max_interactive_width, uint32_t max_interactive_height,
+                                              size_t geom_signature)
+{
+    if (m_shared_pool_key == nullptr && m_canvas.m_context != nullptr)
+        m_shared_pool_key = m_canvas.m_context;
+    SharedImagePool* pool = register_renderer_in_pool(m_shared_pool_key, this);
+    if (pool == nullptr)
+        return give_up_on_scene(geom_signature, "out of GPU memory for the images");
+
+    // Register before potential eviction so releasing another tab never deletes this pool.
+    if (std::find(pool->active_users.begin(), pool->active_users.end(), this) == pool->active_users.end())
+        pool->active_users.push_back(this);
+
+    const bool need_full = (pool->accumulation_image == 0 || pool_needs_realloc(pool->full_size, full_width, full_height));
+    const bool need_interactive = (pool->interactive_display_image == 0 ||
+                                   pool_needs_realloc(pool->interactive_size, max_interactive_width, max_interactive_height));
+    if (need_full || need_interactive) {
+        const uint32_t alloc_full_w = need_full ? std::max(full_width, pool->full_size[0]) : pool->full_size[0];
+        const uint32_t alloc_full_h = need_full ? std::max(full_height, pool->full_size[1]) : pool->full_size[1];
+        // When shrinking (>25% smaller), use the requested dimensions instead of keeping the oversized max.
+        const uint32_t target_full_w = (pool->full_size[0] > full_width + full_width / 4u || pool->full_size[1] > full_height + full_height / 4u)
+            ? full_width : alloc_full_w;
+        const uint32_t target_full_h = (pool->full_size[0] > full_width + full_width / 4u || pool->full_size[1] > full_height + full_height / 4u)
+            ? full_height : alloc_full_h;
+
+        const bool shrink_inter = pool->interactive_size[0] > max_interactive_width + max_interactive_width / 4u ||
+                                  pool->interactive_size[1] > max_interactive_height + max_interactive_height / 4u;
+        const uint32_t target_inter_w = shrink_inter ? max_interactive_width : std::max(max_interactive_width, pool->interactive_size[0]);
+        const uint32_t target_inter_h = shrink_inter ? max_interactive_height : std::max(max_interactive_height, pool->interactive_size[1]);
+
+        const auto try_alloc_pool = [&]() {
+            bool ok = true;
+            glsafe(::glActiveTexture(GL_TEXTURE0));
+            if (need_full) {
+                ok = ok &&
+                     allocate_texture_2d(pool->accumulation_image, target_full_w, target_full_h, GL_RGBA32F, GL_FLOAT, GL_NEAREST) &&
+                     allocate_texture_2d(pool->trans_accumulation_image, target_full_w, target_full_h, GL_RGBA32F, GL_FLOAT, GL_NEAREST) &&
+                     allocate_texture_2d(pool->aux_normal_depth_image, target_full_w, target_full_h, GL_RGBA16F, GL_FLOAT, GL_NEAREST) &&
+                     allocate_texture_2d(pool->aux_albedo_image, target_full_w, target_full_h, GL_RGBA8, GL_UNSIGNED_BYTE, GL_NEAREST) &&
+                     allocate_texture_2d(pool->moment_image, target_full_w, target_full_h, GL_RG32F, GL_FLOAT, GL_NEAREST);
+                for (unsigned int& tex : pool->denoise_images)
+                    ok = ok && allocate_texture_2d(tex, target_full_w, target_full_h, GL_RGBA16F, GL_FLOAT, GL_NEAREST);
+            }
+            if (need_interactive) {
+                ok = ok &&
+                     allocate_texture_2d(pool->interactive_display_image, target_inter_w, target_inter_h, GL_RGBA8, GL_UNSIGNED_BYTE, GL_LINEAR) &&
+                     allocate_texture_2d(pool->interactive_trans_display_image, target_inter_w, target_inter_h, GL_RGBA8, GL_UNSIGNED_BYTE, GL_LINEAR) &&
+                     allocate_texture_2d(pool->history_images[0], target_inter_w, target_inter_h, GL_RGBA32F, GL_FLOAT, GL_NEAREST) &&
+                     allocate_texture_2d(pool->history_images[1], target_inter_w, target_inter_h, GL_RGBA32F, GL_FLOAT, GL_NEAREST) &&
+                     allocate_texture_2d(pool->history_images[2], target_inter_w, target_inter_h, GL_RGBA16F, GL_FLOAT, GL_NEAREST) &&
+                     allocate_texture_2d(pool->history_images[3], target_inter_w, target_inter_h, GL_RGBA8, GL_UNSIGNED_BYTE, GL_NEAREST);
+            }
+            glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
+            return ok;
+        };
+
+        if (!try_alloc_pool() && (!evict_other_scenes() || !try_alloc_pool())) {
+            pool->release_gl_resources();
+            return give_up_on_scene(geom_signature, "out of GPU memory for the images");
+        }
+
+        if (need_full) {
+            pool->full_size = {target_full_w, target_full_h};
+            pool->owner = nullptr;
+            m_history.valid = false;
+            m_gpu_interactive_size = {0, 0};
+            m_gpu_samples = m_gpu_display_size[0] > 0 ? 1u : 0u;
+            m_tile_cursor = 0;
+            m_last_resolved_samples = 0;
+        }
+        if (need_interactive) {
+            pool->interactive_size = {target_inter_w, target_inter_h};
+            m_history.valid = false;
+            m_gpu_interactive_size = {0, 0};
+        }
+    }
+
+    pool->owner = this;
     return true;
 }
 
@@ -2236,6 +2466,10 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     GLShaderProgram* compute_shader = filament_layers ? filament_layers_shader() : wxGetApp().get_shader("pathtrace_compute");
     GLShaderProgram* denoise_shader = wxGetApp().get_shader("pathtrace_denoise");
 
+    if (m_shared_pool_key == nullptr && m_canvas.m_context != nullptr)
+        m_shared_pool_key = m_canvas.m_context;
+    SharedImagePool* pool = register_renderer_in_pool(m_shared_pool_key, this);
+
     if (m_gpu_scene_signature != m_geom_signature && !upload_scene(geom_signature))
         return false;
 
@@ -2263,14 +2497,27 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     const uint32_t full_width = std::max(1u, uint32_t(std::lround(float(canvas_width) * full_scale)));
     const uint32_t full_height = std::max(1u, uint32_t(std::lround(float(canvas_height) * full_scale)));
     auto [interactive_width, interactive_height] = quantize_orbit_extent(m_dynamic_orbit_scale, full_width, full_height);
+    const auto [max_inter_w, max_inter_h] = quantize_orbit_extent(quality.max_orbit_scale, full_width, full_height);
+    const uint32_t max_interactive_width = std::max(interactive_width, max_inter_w);
+    const uint32_t max_interactive_height = std::max(interactive_height, max_inter_h);
 
-    // The images only follow the canvas size: switching between the interactive and the full
-    // resolution passes reallocates nothing.
-    if ((m_gpu_accumulation_image == 0 || m_gpu_image_size[0] != full_width || m_gpu_image_size[1] != full_height) &&
-        !allocate_images(full_width, full_height, geom_signature))
+    // Only the two resolved display images stay per canvas; switching between tabs keeps them ready
+    // to composite while sharing the heavier working buffers.
+    if ((m_gpu_display_image == 0 || m_gpu_image_size[0] != full_width || m_gpu_image_size[1] != full_height) &&
+        !allocate_display_images(full_width, full_height, geom_signature))
         return false;
 
     const uint32_t target_max_samples = interactive ? 1u : (quality.cfg_max_samples + 1u);
+    if (pool == nullptr || pool->owner != this) {
+        m_history.valid = false;
+        m_gpu_interactive_size = {0, 0};
+        if (m_gpu_samples < target_max_samples) {
+            m_gpu_samples = m_gpu_display_size[0] > 0 ? 1u : 0u;
+            m_tile_cursor = 0;
+            m_last_resolved_samples = 0;
+        }
+    }
+
     // Nothing on screen yet after a reset: start with the cheap interactive pass, never with a
     // full resolution frame in a single dispatch.
     const bool interactive_pass = interactive || m_gpu_samples == 0;
@@ -2287,6 +2534,12 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     bool resolve_full = false;
     bool interactive_history = false;
     if (m_gpu_samples < target_max_samples) {
+        if (!acquire_shared_images(full_width, full_height, max_interactive_width, max_interactive_height, geom_signature))
+            return false;
+        pool = find_shared_pool(m_shared_pool_key);
+        if (pool == nullptr)
+            return false;
+
         PathTraceCamera camera;
         camera.position = source_camera.get_position().cast<float>();
         camera.right = source_camera.get_dir_right().cast<float>();
@@ -2298,11 +2551,11 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         else
             camera.vertical_fov_degrees = float(source_camera.get_fov());
 
-        glsafe(::glBindImageTexture(0, m_gpu_accumulation_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F));
-        glsafe(::glBindImageTexture(1, m_gpu_aux_normal_depth_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA16F));
-        glsafe(::glBindImageTexture(2, m_gpu_trans_accumulation_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F));
-        glsafe(::glBindImageTexture(3, m_gpu_aux_albedo_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8));
-        glsafe(::glBindImageTexture(4, m_gpu_moment_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RG32F));
+        glsafe(::glBindImageTexture(0, pool->accumulation_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F));
+        glsafe(::glBindImageTexture(1, pool->aux_normal_depth_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA16F));
+        glsafe(::glBindImageTexture(2, pool->trans_accumulation_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F));
+        glsafe(::glBindImageTexture(3, pool->aux_albedo_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8));
+        glsafe(::glBindImageTexture(4, pool->moment_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RG32F));
 
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_gpu_node_buffer));
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_gpu_triangle_buffer));
@@ -2406,9 +2659,9 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             compute_shader->set_uniform("history_bed_tex", 1);
             compute_shader->set_uniform("history_normal_depth_tex", 2);
             compute_shader->set_uniform("history_albedo_tex", 3);
-            for (size_t i = 0; i < m_gpu_history_images.size(); ++i) {
+            for (size_t i = 0; i < pool->history_images.size(); ++i) {
                 glsafe(::glActiveTexture(GL_TEXTURE0 + GLenum(i)));
-                glsafe(::glBindTexture(GL_TEXTURE_2D, m_gpu_history_images[i]));
+                glsafe(::glBindTexture(GL_TEXTURE_2D, pool->history_images[i]));
             }
             glsafe(::glActiveTexture(GL_TEXTURE0));
 
@@ -2435,17 +2688,17 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             m_gpu_interactive_size = {render_width, render_height};
             resolve_interactive = true;
 
-            for (int i = int(m_gpu_history_images.size()) - 1; i >= 0; --i) {
+            for (int i = int(pool->history_images.size()) - 1; i >= 0; --i) {
                 glsafe(::glActiveTexture(GL_TEXTURE0 + GLenum(i)));
                 glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
             }
             // This frame becomes the history of the next one.
             glsafe(::glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT));
-            const std::array<unsigned int, 4> history_sources = { m_gpu_accumulation_image, m_gpu_trans_accumulation_image,
-                                                                   m_gpu_aux_normal_depth_image, m_gpu_aux_albedo_image };
+            const std::array<unsigned int, 4> history_sources = { pool->accumulation_image, pool->trans_accumulation_image,
+                                                                   pool->aux_normal_depth_image, pool->aux_albedo_image };
             for (size_t i = 0; i < history_sources.size(); ++i)
                 glsafe(::glCopyImageSubData(history_sources[i], GL_TEXTURE_2D, 0, 0, 0, 0,
-                                            m_gpu_history_images[i], GL_TEXTURE_2D, 0, 0, 0, 0,
+                                            pool->history_images[i], GL_TEXTURE_2D, 0, 0, 0, 0,
                                             GLsizei(render_width), GLsizei(render_height), 1));
             m_history.valid = true;
             m_history.scene_signature = history_signature;

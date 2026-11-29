@@ -109,7 +109,6 @@ private:
     unsigned int m_gpu_normal_buffer{0};
     unsigned int m_gpu_instance_buffer{0};
     unsigned int m_gpu_tlas_buffer{0};
-    unsigned int m_gpu_accumulation_image{0};
     unsigned int m_gpu_display_image{0};
     std::unique_ptr<GLShaderProgram> m_filament_layers_shader;
     bool m_filament_layers_shader_failed{false};
@@ -119,21 +118,12 @@ private:
 
     // Path tracing is the shading model of this canvas and the graphics card can run it.
     bool is_chosen() const;
-    unsigned int m_gpu_trans_accumulation_image{0};
     unsigned int m_gpu_trans_display_image{0};
-    // Denoiser inputs (first surface normal and distance, albedo and class) and its ping-pong images
-    // (color A, color B, bed A, bed B).
-    unsigned int m_gpu_aux_normal_depth_image{0};
-    unsigned int m_gpu_aux_albedo_image{0};
-    // Sum of the squared luminance of the samples, for the variance the denoiser follows.
-    unsigned int m_gpu_moment_image{0};
-    std::array<unsigned int, 4> m_gpu_denoise_images{0, 0, 0, 0};
-    // Display images of the reduced resolution interactive pass. They stay on screen until the first
-    // full resolution sample is complete, so that releasing the mouse never stalls on a full frame.
-    unsigned int m_gpu_interactive_display_image{0};
-    unsigned int m_gpu_interactive_trans_display_image{0};
-    // All path tracing images are allocated at the full render size; the interactive pass renders
-    // into their top left corner, of this size.
+    // Key of the OpenGL context whose shared accumulation, denoiser, interactive and history images this
+    // renderer draws with; registered when first needed.
+    const void* m_shared_pool_key{nullptr};
+    // Sub-rect of the shared interactive display images holding this canvas's last orbit frame, when it
+    // owns the shared pool.
     std::array<unsigned int, 2> m_gpu_interactive_size{0, 0};
     // The progressive passes render into the top left corner too, at this share of the full render size
     // on each side, and the full resolution display image last resolved holds this size.
@@ -141,10 +131,6 @@ private:
     std::array<unsigned int, 2> m_gpu_display_size{0, 0};
     // Whether the automatic scale of this accumulation is chosen, from the GPU time of its first tiles.
     bool m_progressive_scale_chosen{false};
-    // The previous interactive frame, which the next one reprojects and blends with: copies of its
-    // accumulation, bed term, first surfaces and their class, and the camera and size it was rendered
-    // with. Valid while nothing but the camera changed since.
-    std::array<unsigned int, 4> m_gpu_history_images{0, 0, 0, 0};
     struct History {
         bool valid{false};
         size_t scene_signature{0};
@@ -280,13 +266,19 @@ private:
     void forget_uploads();
     void free_cpu_scene();
     void reset_accumulation();
+    bool has_gpu_resources() const;
+    void release_scene_only(bool gl_current);
+    bool evict_other_scenes();
     bool give_up_on_scene(size_t geom_signature, const char* reason);
     QualitySettings quality_settings() const;
     void extract_preview_toolpaths(BvhJob& job, bool plate_visible, PartPlate* current_plate) const;
     void extract_prepare_volumes(BvhJob& job, const std::vector<ColorRGBA>& extruder_colors, bool plate_visible, PartPlateList& plate_list) const;
     void update_scene_colors(const std::vector<ColorRGBA>& extruder_colors, const std::vector<int>& sss_families, size_t preview_color_signature);
     bool upload_scene(size_t geom_signature);
-    bool allocate_images(uint32_t full_width, uint32_t full_height, size_t geom_signature);
+    bool allocate_display_images(uint32_t full_width, uint32_t full_height, size_t geom_signature);
+    bool acquire_shared_images(uint32_t full_width, uint32_t full_height,
+                               uint32_t max_interactive_width, uint32_t max_interactive_height,
+                               size_t geom_signature);
     void update_instances_and_tlas(size_t transform_signature);
     void read_back_gpu_times(int write_query_idx, int read_query_idx, uint32_t full_width, float min_orbit_scale, float max_orbit_scale, float tile_budget_ms);
     // Picks the automatic scale of the progressive passes once the GPU time of their tiles is known, and
