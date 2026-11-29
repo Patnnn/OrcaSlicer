@@ -28,7 +28,8 @@ namespace {
 // each: the deeper tree culls more of them than its extra boxes cost.
 constexpr size_t leaf_triangle_count = 4;
 constexpr size_t leaf_bead_count = 1;
-constexpr int max_bvh_depth = 24;
+// Stays below pathtrace.comp's 32-entry s_blas_stack while preventing deep multi-million-bead BVHs from capping wide leaves.
+constexpr int max_bvh_depth = 30;
 constexpr size_t sah_bin_count = 12;
 
 struct Bounds
