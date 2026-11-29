@@ -1586,10 +1586,13 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
                 layers_reflect += layers_through * layers_through * layer_reflect / denominator;
                 layers_through *= layer_through / denominator;
                 // Light reaches what lies behind and comes back through the layers in front, so that
-                // adds at most the square of what gets through: below 0.5%, or past the budget, what
-                // lies behind counts as more of the same filament.
+                // adds at most the square of what gets through: below 0.5% (2% on Low), or past the
+                // budget (12 layers on Low and in interactive frames, 32 otherwise), what lies behind
+                // counts as more of the same filament.
                 float through = max3(layers_through);
-                if (through * through < 0.005 || ++layers_count >= (g_interactive ? 12 : 32)) {
+                float layer_cutoff = (quality_preset == 0) ? 0.02 : 0.005;
+                int layer_limit = (g_interactive || quality_preset == 0) ? 12 : 32;
+                if (through * through < layer_cutoff || ++layers_count >= layer_limit) {
                     stop = true;
                     base = saunderson_inside(layer_color);
                 }
