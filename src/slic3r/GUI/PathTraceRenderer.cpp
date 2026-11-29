@@ -586,6 +586,7 @@ void PathTraceRenderer::reset_accumulation()
 {
     m_gpu_samples = 0;
     m_tile_cursor = 0;
+    m_last_resolved_samples = 0;
 }
 
 void PathTraceRenderer::render_fps_overlay(ImGuiWrapper& imgui) const
@@ -2247,6 +2248,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
 
             m_gpu_samples = 1;
             m_tile_cursor = 0;
+            m_last_resolved_samples = 0;
             m_tiles_per_frame = 4u;
             m_gpu_dispatch_full_res_ms.clear();
             m_gpu_ms_per_tile = 0.0f;
@@ -2319,8 +2321,18 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             if (m_tile_cursor >= total_tiles) {
                 m_tile_cursor = 0;
                 m_gpu_samples += 1;
-                // The display only takes whole samples, so it never shows tiles at different sample counts.
-                resolve_full = true;
+                const uint32_t completed_samples = m_gpu_samples - 1u;
+                // Denoise every sample early for responsiveness, then throttle as variance stabilizes
+                // so later samples refresh every 2 or 4 spp while always resolving the final sample.
+                const uint32_t resolve_interval = (completed_samples <= 16u) ? 1u
+                                                : (completed_samples <= 64u) ? 2u : 4u;
+                if (m_gpu_samples >= target_max_samples ||
+                    completed_samples < m_last_resolved_samples ||
+                    (completed_samples - m_last_resolved_samples) >= resolve_interval) {
+                    // The display only takes whole samples, so it never shows tiles at different sample counts.
+                    resolve_full = true;
+                    m_last_resolved_samples = completed_samples;
+                }
             }
         }
 

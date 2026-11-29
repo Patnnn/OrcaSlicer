@@ -161,6 +161,7 @@ private:
     std::vector<VolumeBlas> m_volume_blas;
     std::vector<PathTraceGpuInstance> m_gpu_instances;
     uint32_t m_gpu_samples{0};
+    uint32_t m_last_resolved_samples{0};
     uint32_t m_max_samples{2048};
     bool m_is_interactive{false};
     // Begin and end timestamps of the path tracing dispatches, double buffered. Timestamps, because a
