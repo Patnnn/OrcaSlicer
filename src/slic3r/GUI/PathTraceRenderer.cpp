@@ -1674,17 +1674,20 @@ void PathTraceRenderer::read_back_gpu_times(int write_query_idx, int read_query_
         const float elapsed_ms = float(double(end_ns > begin_ns ? end_ns - begin_ns : 0) * 1e-6);
         m_gpu_dispatch_time_ms = elapsed_ms;
         if (m_gpu_timer_is_interactive[slot]) {
+            const bool first_measurement = m_gpu_dispatch_interactive_ms.empty();
             m_gpu_dispatch_interactive_ms.add(elapsed_ms);
             // The cost of an interactive frame follows its pixel count, so the scale that meets
-            // the 8 ms target follows from the one measured at once. It drops straight there,
-            // which takes one frame instead of a dozen when orbiting starts at a high scale, and
-            // grows back gradually.
-            if (elapsed_ms > 0.2f && full_width > 0) {
+            // the 8 ms target follows from the one measured at once. Clamp the divisor rather than
+            // skipping sub-0.2 ms frames (otherwise fast GPUs freeze at the initial floor); jump
+            // most of the way on the first timed frame, then damp upward steps gradually.
+            if (elapsed_ms > 0.0f && full_width > 0) {
                 const float measured_scale = float(m_gpu_timer_res[slot][0]) / float(full_width);
-                const float ideal_scale = measured_scale * std::sqrt(8.0f / elapsed_ms);
+                const float ideal_scale = measured_scale * std::sqrt(8.0f / std::max(elapsed_ms, 0.2f));
                 const float next_scale = ideal_scale < m_dynamic_orbit_scale
                     ? ideal_scale
-                    : m_dynamic_orbit_scale + 0.25f * (ideal_scale - m_dynamic_orbit_scale);
+                    : (first_measurement
+                        ? 0.85f * ideal_scale
+                        : m_dynamic_orbit_scale + 0.25f * (ideal_scale - m_dynamic_orbit_scale));
                 m_dynamic_orbit_scale = std::clamp(next_scale, min_orbit_scale, max_orbit_scale);
             }
         } else {
@@ -2078,7 +2081,14 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         return false;
 
 
-    const float active_orbit_scale = std::round(m_dynamic_orbit_scale * 20.0f) * 0.05f;
+    auto quantize_orbit_extent = [&](float raw_scale, uint32_t full_w, uint32_t full_h) {
+        const float clamped = std::clamp(raw_scale, quality.min_orbit_scale, quality.max_orbit_scale);
+        const float quantized = std::round(clamped * 20.0f) * 0.05f;
+        return std::pair<uint32_t, uint32_t>{
+            std::clamp(uint32_t(std::lround(float(full_w) * quantized)), 1u, full_w),
+            std::clamp(uint32_t(std::lround(float(full_h) * quantized)), 1u, full_h)
+        };
+    };
 
     // Full render size, at most 1440 pixels on the long side, and the interactive size within it.
     const uint32_t canvas_width = uint32_t(std::max(1, canvas_size.get_width()));
@@ -2086,8 +2096,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     const float full_scale = std::min(1.0f, 1440.0f / float(std::max(canvas_width, canvas_height)));
     const uint32_t full_width = std::max(1u, uint32_t(std::lround(float(canvas_width) * full_scale)));
     const uint32_t full_height = std::max(1u, uint32_t(std::lround(float(canvas_height) * full_scale)));
-    const uint32_t interactive_width = std::clamp(uint32_t(std::lround(float(full_width) * active_orbit_scale)), 1u, full_width);
-    const uint32_t interactive_height = std::clamp(uint32_t(std::lround(float(full_height) * active_orbit_scale)), 1u, full_height);
+    auto [interactive_width, interactive_height] = quantize_orbit_extent(m_dynamic_orbit_scale, full_width, full_height);
 
     // The images only follow the canvas size: switching between the interactive and the full
     // resolution passes reallocates nothing.
@@ -2135,6 +2144,19 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_gpu_shading_buffer));
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_gpu_normal_buffer));
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_gpu_tlas_buffer));
+
+        if (m_gpu_timer_queries[0] == 0) {
+            glsafe(::glGenQueries(GLsizei(m_gpu_timer_queries.size()), m_gpu_timer_queries.data()));
+            m_gpu_timer_query_in_flight[0] = false;
+            m_gpu_timer_query_in_flight[1] = false;
+        }
+
+        const int read_query_idx = 1 - m_gpu_timer_query_idx;
+        const int write_query_idx = m_gpu_timer_query_idx;
+        read_back_gpu_times(write_query_idx, read_query_idx, full_width, quality.min_orbit_scale, quality.max_orbit_scale);
+        const auto [updated_w, updated_h] = quantize_orbit_extent(m_dynamic_orbit_scale, full_width, full_height);
+        interactive_width = updated_w;
+        interactive_height = updated_h;
 
         const uint32_t render_width = interactive_pass ? interactive_width : full_width;
         const uint32_t render_height = interactive_pass ? interactive_height : full_height;
@@ -2189,16 +2211,6 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         // A pixel's variance is too rough an estimate before an eighth of its samples.
         compute_shader->set_uniform("adaptive_error", quality.adaptive_error);
         compute_shader->set_uniform("adaptive_min_samples", int(quality.cfg_max_samples / 8u));
-
-        if (m_gpu_timer_queries[0] == 0) {
-            glsafe(::glGenQueries(GLsizei(m_gpu_timer_queries.size()), m_gpu_timer_queries.data()));
-            m_gpu_timer_query_in_flight[0] = false;
-            m_gpu_timer_query_in_flight[1] = false;
-        }
-
-        const int read_query_idx = 1 - m_gpu_timer_query_idx;
-        const int write_query_idx = m_gpu_timer_query_idx;
-        read_back_gpu_times(write_query_idx, read_query_idx, full_width, quality.min_orbit_scale, quality.max_orbit_scale);
 
         m_gpu_timer_is_interactive[write_query_idx] = interactive_pass;
         m_gpu_timer_res[write_query_idx] = {render_width, render_height};
