@@ -47,7 +47,7 @@ uniform float luminance_sigma;
 const float CLASS_OPAQUE = 2.0 / 3.0;
 // Sharpness of the normal edge stop, as a power of the cosine between two normals: with few samples
 // it is soft, and it hardens to its full sharpness by NORMAL_STOP_SAMPLES, see main().
-const float NORMAL_POWER_FEW = 2.0;
+const float NORMAL_POWER_FEW = 16.0;
 const float NORMAL_POWER = 32.0;
 const float NORMAL_STOP_SAMPLES = 16.0;
 
@@ -191,11 +191,10 @@ void main()
         float color_sigma = use_variance ? 4.0 * sqrt(variance_p) + 1e-4 : luminance_sigma;
         // The layers of a print in Preview are a few pixels high, and the normals of their beads turn
         // across each: a sharp normal stop keeps a pixel from its neighbors above and below, and with few
-        // samples their noise stays. Softer at first, it lets the variance guided luminance stop decide
-        // what is noise; the layers return sharp as the samples, and the stop, grow.
+        // samples their noise stays. Slightly softer from sample 1 onward, it avoids a sudden jump at
+        // sample 2 while keeping curved highlights clean; the layers reach full sharpness at 16 samples.
         float samples_p = texelFetch(bed_accumulation_tex, p, 0).a;
-        float normal_power = use_variance ? mix(NORMAL_POWER_FEW, NORMAL_POWER, clamp((samples_p - 1.0) / (NORMAL_STOP_SAMPLES - 1.0), 0.0, 1.0))
-                                          : NORMAL_POWER;
+        float normal_power = mix(NORMAL_POWER_FEW, NORMAL_POWER, clamp((samples_p - 1.0) / (NORMAL_STOP_SAMPLES - 1.0), 0.0, 1.0));
         bool is_bg = alb_p.a < 0.17;
         float n_p_len2 = dot(nd_p.xyz, nd_p.xyz);
         vec3 n_p = n_p_len2 > 1e-6 ? nd_p.xyz * inversesqrt(n_p_len2) : vec3(0.0);
