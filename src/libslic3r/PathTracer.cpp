@@ -354,32 +354,51 @@ void append_path_trace_triangles(std::vector<PathTraceTriangle>& triangles,
         return;
     const Vec4f clamped_albedo = albedo.cwiseMax(0.0f).cwiseMin(1.0f);
 
-    const size_t needed = triangles.size() + indices.size();
-    if (needed > triangles.capacity()) {
+    const size_t base = triangles.size();
+    const size_t needed = base + indices.size();
+    if (needed > triangles.capacity())
         triangles.reserve(std::max(needed, triangles.capacity() * 2));
-    }
+    triangles.resize(needed);
+
+    const auto parallel_fill = [&](auto fn) {
+        if (indices.size() >= 8192) {
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, indices.size()),
+                [&](const tbb::blocked_range<size_t>& range) {
+                    for (size_t f = range.begin(); f < range.end(); ++f)
+                        fn(f);
+                });
+        } else {
+            for (size_t f = 0; f < indices.size(); ++f)
+                fn(f);
+        }
+    };
+
     if (!smooth_normals) {
-        for (const Vec3i32& face : indices) {
-            PathTraceTriangle triangle;
+        parallel_fill([&](size_t f) {
+            const Vec3i32& face = indices[f];
+            PathTraceTriangle& triangle = triangles[base + f];
             triangle.a = vertices[size_t(face.x())];
             triangle.b = vertices[size_t(face.y())];
             triangle.c = vertices[size_t(face.z())];
             triangle.albedo = clamped_albedo;
-            triangles.push_back(std::move(triangle));
-        }
+            triangle.smooth = false;
+        });
         return;
     }
+
     // Face normals scaled by twice the face area, which weighs the average, and the faces around each
     // vertex in compressed rows.
     std::vector<Vec3f> face_normals(indices.size());
-    std::vector<uint32_t> row_start(vertices.size() + 1, 0);
-    for (size_t f = 0; f < indices.size(); ++f) {
+    parallel_fill([&](size_t f) {
         const Vec3i32& face = indices[f];
         face_normals[f] = (vertices[size_t(face.y())] - vertices[size_t(face.x())])
                               .cross(vertices[size_t(face.z())] - vertices[size_t(face.x())]);
+    });
+
+    std::vector<uint32_t> row_start(vertices.size() + 1, 0);
+    for (const Vec3i32& face : indices)
         for (int k = 0; k < 3; ++k)
             ++row_start[size_t(face[k]) + 1];
-    }
     for (size_t v = 0; v < vertices.size(); ++v)
         row_start[v + 1] += row_start[v];
     std::vector<uint32_t> vertex_faces(row_start.back());
@@ -388,9 +407,9 @@ void append_path_trace_triangles(std::vector<PathTraceTriangle>& triangles,
         for (int k = 0; k < 3; ++k)
             vertex_faces[fill[size_t(indices[f][k])]++] = uint32_t(f);
 
-    for (size_t f = 0; f < indices.size(); ++f) {
+    parallel_fill([&](size_t f) {
         const Vec3i32& face = indices[f];
-        PathTraceTriangle triangle;
+        PathTraceTriangle& triangle = triangles[base + f];
         triangle.a = vertices[size_t(face.x())];
         triangle.b = vertices[size_t(face.y())];
         triangle.c = vertices[size_t(face.z())];
@@ -409,8 +428,7 @@ void append_path_trace_triangles(std::vector<PathTraceTriangle>& triangles,
             triangle.vertex_normals[size_t(k)] = pack_unit_vector_oct(sum.squaredNorm() > 0.0f ? Vec3f(sum.normalized()) : face_unit);
         }
         triangle.smooth = true;
-        triangles.push_back(std::move(triangle));
-    }
+    });
 }
 
 void append_path_trace_triangles(std::vector<PathTraceTriangle>& triangles,
