@@ -130,7 +130,7 @@ Vec4f resolve_extruder_albedo(int extruder_id, const GLVolume* vol, const std::v
 void render_pathtrace_fullscreen_texture(GLModel& quad, unsigned int tex_id, float u, float v)
 {
     GLShaderProgram* shader = wxGetApp().get_shader("flat_texture");
-    if (shader == nullptr || tex_id == 0 || !quad.is_initialized())
+    if (shader == nullptr || tex_id == 0 || !quad.is_initialized() || u <= 0.0f || v <= 0.0f)
         return;
 
     Transform3d stretch = Transform3d::Identity();
@@ -2706,8 +2706,15 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     if (pool == nullptr || pool->owner != this) {
         m_history.valid = false;
         m_gpu_interactive_size = {0, 0};
-        if (m_gpu_samples < target_max_samples) {
-            m_gpu_samples = m_gpu_display_size[0] > 0 ? 1u : 0u;
+        if (m_gpu_display_size[0] == 0) {
+            // The shared interactive image belongs to another tab now and this canvas has no
+            // resolved display image yet, so force a fresh interactive pass even while interactive
+            // (where target_max_samples == 1).
+            m_gpu_samples = 0;
+            m_tile_cursor = 0;
+            m_last_resolved_samples = 0;
+        } else if (m_gpu_samples < target_max_samples) {
+            m_gpu_samples = 1u;
             m_tile_cursor = 0;
             m_last_resolved_samples = 0;
         }
