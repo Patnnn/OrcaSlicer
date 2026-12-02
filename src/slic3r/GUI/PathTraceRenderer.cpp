@@ -126,7 +126,7 @@ Vec4f resolve_extruder_albedo(int extruder_id, const GLVolume* vol, const std::v
 void render_pathtrace_fullscreen_texture(GLModel& quad, unsigned int tex_id, float u, float v)
 {
     GLShaderProgram* shader = wxGetApp().get_shader("flat_texture");
-    if (shader == nullptr || tex_id == 0 || !quad.is_initialized())
+    if (shader == nullptr || tex_id == 0 || !quad.is_initialized() || u <= 0.0f || v <= 0.0f)
         return;
 
     Transform3d stretch = Transform3d::Identity();
@@ -1468,13 +1468,13 @@ void PathTraceRenderer::resolve_image(GLShaderProgram& shader, bool interactive,
 PathTraceRenderer::QualitySettings PathTraceRenderer::quality_settings() const
 {
     std::string pt_quality = "medium";
-    float resolution_scale = 0.0f;
+    float resolution_scale = 1.0f;
     if (const AppConfig* cfg = wxGetApp().app_config) {
         const std::string q = cfg->get(SETTING_OPENGL_PATHTRACE_QUALITY);
         if (!q.empty())
             pt_quality = q;
         const std::string resolution = cfg->get(SETTING_OPENGL_PATHTRACE_RESOLUTION);
-        resolution_scale = resolution == "100" ? 1.0f : resolution == "75" ? 0.75f : resolution == "50" ? 0.5f : 0.0f;
+        resolution_scale = resolution == "auto" ? 0.0f : resolution == "75" ? 0.75f : resolution == "50" ? 0.5f : 1.0f;
     }
 
     uint32_t cfg_max_samples = 128u;

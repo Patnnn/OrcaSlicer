@@ -475,10 +475,10 @@ std::vector<Preference> build_table()
     pathtrace_quality.shown   = &PathTraceRenderer::is_available;
     Preference& pathtrace_resolution = t.choice(
         SETTING_OPENGL_PATHTRACE_RESOLUTION, L("Path tracer resolution"),
-        {{"auto", L("Auto")}, {"100", "100%"}, {"75", "75%"}, {"50", "50%"}},
+        {{"100", "100%"}, {"auto", L("Auto")}, {"75", "75%"}, {"50", "50%"}},
         {L("Path traces the image at a lower resolution and scales it up, so that each sample takes less time on a slower "
            "graphics card.\n"
-           "Auto lowers it only as far as needed for the image to finish in a few seconds.")});
+           "Full resolution is the default; Auto lowers it only as far as needed for the image to finish in a few seconds.")});
     pathtrace_resolution.shown = &PathTraceRenderer::is_available;
     Preference& filament_layers = t.checkbox(
         SETTING_OPENGL_PATHTRACE_FILAMENT_LAYERS, L("Light through filament layers"),
