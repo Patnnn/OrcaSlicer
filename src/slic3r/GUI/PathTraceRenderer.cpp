@@ -1946,9 +1946,7 @@ PathTraceRenderer::QualitySettings PathTraceRenderer::quality_settings() const
         tile_budget_ms = 8.0f;
         min_orbit_scale = 0.15f;
         max_orbit_scale = 0.50f;
-        // Low trades a little detail for speed: twice the error of Medium leaves single noisy pixels on
-        // edges and layer lines, which the eye does not see, for about a sixth less GPU time.
-        adaptive_error = 8.0f;
+        adaptive_error = 4.0f;
         auto_sample_ms = 40.0f;
     } else if (pt_quality == "high") {
         cfg_max_samples = 256u;
