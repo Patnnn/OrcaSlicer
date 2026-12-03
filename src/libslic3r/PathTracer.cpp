@@ -776,14 +776,15 @@ float invalid_vertex_id_bits()
 
 // Packs the primitives in the order of the BVH leaves; pack(source, slot) fills a slot's geometry.
 template<typename Primitive, typename Pack>
-PathTraceGpuScene pack_path_trace_scene(const BvhBuilder& bvh, const std::vector<Primitive>& primitives, Pack pack)
+PathTraceGpuScene pack_path_trace_scene(const BvhBuilder& bvh, const std::vector<Primitive>& primitives, Pack pack, bool with_shadings = true)
 {
     if (bvh.cancelled() || bvh.empty())
         return {};
     const std::vector<PrimInfo>& prims = bvh.prims();
     PathTraceGpuScene packed;
     packed.triangles.resize(prims.size());
-    packed.shadings.resize(prims.size());
+    if (with_shadings)
+        packed.shadings.resize(prims.size());
     packed.original_indices.resize(prims.size());
     tbb::parallel_for(tbb::blocked_range<size_t>(0, prims.size()),
         [&](const tbb::blocked_range<size_t>& range) {
@@ -792,10 +793,12 @@ PathTraceGpuScene pack_path_trace_scene(const BvhBuilder& bvh, const std::vector
                 packed.original_indices[i] = orig_idx;
                 const Primitive& source = primitives[orig_idx];
                 PathTraceGpuTriangle& slot = packed.triangles[i];
-                PathTraceGpuShading& shading = packed.shadings[i];
-                for (Eigen::Index channel = 0; channel < 4; ++channel)
-                    shading.albedo[size_t(channel)] = source.albedo[channel];
-                shading.params = {0.20f, 0.0f, 0.0f, 0.0f};
+                if (with_shadings) {
+                    PathTraceGpuShading& shading = packed.shadings[i];
+                    for (Eigen::Index channel = 0; channel < 4; ++channel)
+                        shading.albedo[size_t(channel)] = source.albedo[channel];
+                    shading.params = {0.20f, 0.0f, 0.0f, 0.0f};
+                }
                 pack(source, slot);
                 slot.a[3] = -1.0f; // default tag_z
                 slot.b[3] = invalid_vertex_id_bits();
@@ -920,7 +923,7 @@ Vec3f path_trace_bead_normal(const PathTraceBead& bead, const Vec3f& point)
     return frame * grad;
 }
 
-PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceTriangle>& triangles, const std::atomic<bool>* cancel_token, bool with_normals)
+PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceTriangle>& triangles, const std::atomic<bool>* cancel_token, bool with_normals, bool with_shadings)
 {
     if (cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))
         return {};
@@ -944,7 +947,7 @@ PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceTriangle
             slot.b[axis] = source.b[axis];
             slot.c[axis] = source.c[axis];
         }
-    });
+    }, with_shadings);
     if (!with_normals || packed.triangles.empty())
         return packed;
     packed.normals.resize(packed.triangles.size());
@@ -958,7 +961,7 @@ PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceTriangle
     return packed;
 }
 
-PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceBead>& beads, const std::atomic<bool>* cancel_token)
+PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceBead>& beads, const std::atomic<bool>* cancel_token, bool with_shadings)
 {
     if (cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))
         return {};
@@ -981,7 +984,7 @@ PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceBead>& b
         slot.c[0] = source.flat_half_width();
         slot.c[1] = source.radius();
         slot.c[2] = 0.0f;
-    });
+    }, with_shadings);
 }
 
 } // namespace Slic3r

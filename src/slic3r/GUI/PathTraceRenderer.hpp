@@ -99,6 +99,10 @@ private:
     // Compact material palette (16 B/unique material) and per-primitive 32-bit material IDs.
     std::vector<std::array<float, 4>> m_gpu_materials;
     std::vector<uint32_t> m_gpu_material_indices;
+    // Per-palette extruder ID (SIZE_MAX for fixed materials) and cached opacity in Prepare, enabling O(palette) color updates.
+    std::vector<size_t> m_prepare_material_ext_id;
+    std::vector<float> m_prepare_material_alpha;
+    bool m_scene_has_translucent{false};
     size_t m_preview_color_signature{0};
     std::chrono::steady_clock::time_point m_last_change_time{};
     unsigned int m_gpu_node_buffer{0};
@@ -213,6 +217,9 @@ private:
         PathTraceGpuScene gpu_scene;
         std::vector<std::array<float, 4>> gpu_materials;
         std::vector<uint32_t> gpu_material_indices;
+        std::vector<size_t> prepare_material_ext_id;
+        std::vector<float> prepare_material_alpha;
+        bool has_translucent{false};
         std::vector<VolumeBlas> volume_blas;
         std::vector<size_t> gpu_tri_vertex_id;
     };
