@@ -17,6 +17,7 @@
 #include <limits>
 
 #include <tbb/blocked_range.h>
+#include <tbb/enumerable_thread_specific.h>
 #include <tbb/parallel_for.h>
 #include <tbb/parallel_invoke.h>
 #include <tbb/parallel_reduce.h>
@@ -102,44 +103,164 @@ public:
         if (m_nodes[0].is_leaf())
             return {m_nodes[0]};
         std::vector<PathTraceGpuNode> packed(m_nodes.size() + 1);
-        std::vector<int> new_indices(m_nodes.size(), -1);
-        std::vector<int> queue;
-        queue.reserve(m_nodes.size());
 
-        new_indices[0] = 0;
-        queue.push_back(0);
+        if (m_nodes.size() <= 4096) {
+            std::vector<int> new_indices(m_nodes.size(), -1);
+            std::vector<int> queue;
+            queue.reserve(m_nodes.size());
+
+            new_indices[0] = 0;
+            queue.push_back(0);
+            // Slot 1 stays zero-initialized alignment padding so every child pair lands on an even index.
+            size_t next_child_idx = 2;
+            size_t head = 0;
+
+            while (head < queue.size()) {
+                const int u = queue[head++];
+                const PathTraceGpuNode& source = m_nodes[size_t(u)];
+                const int dst_idx = new_indices[size_t(u)];
+                assert(dst_idx >= 0 && dst_idx < int(packed.size()));
+                PathTraceGpuNode& dst = packed[size_t(dst_idx)];
+                dst = source;
+
+                if (!source.is_leaf()) {
+                    const int left_child_dst = int(next_child_idx);
+                    const int right_child_dst = int(next_child_idx + 1);
+                    next_child_idx += 2;
+                    dst.left_or_first = left_child_dst;
+
+                    const int left_src = source.left_or_first;
+                    const int right_src = left_src + 1;
+                    if (left_src >= 0 && size_t(left_src) < m_nodes.size()) {
+                        new_indices[size_t(left_src)] = left_child_dst;
+                        queue.push_back(left_src);
+                    }
+                    if (right_src >= 0 && size_t(right_src) < m_nodes.size()) {
+                        new_indices[size_t(right_src)] = right_child_dst;
+                        queue.push_back(right_src);
+                    }
+                }
+            }
+
+            packed.resize(next_child_idx);
+            return packed;
+        }
+
+        // Parallel Top-Level BFS followed by slab-parallel subtree BFS: preserves contiguous even child pairs.
+        struct NodeRef
+        {
+            int src;
+            int dst;
+        };
+        constexpr int TOP_BFS_DEPTH = 10;
+        std::vector<NodeRef> top_queue;
+        top_queue.reserve(size_t(1) << TOP_BFS_DEPTH);
+        top_queue.push_back({0, 0});
         // Slot 1 stays zero-initialized alignment padding so every child pair lands on an even index.
         size_t next_child_idx = 2;
         size_t head = 0;
 
-        while (head < queue.size()) {
-            const int u = queue[head++];
-            const PathTraceGpuNode& source = m_nodes[size_t(u)];
-            const int dst_idx = new_indices[size_t(u)];
-            assert(dst_idx >= 0 && dst_idx < int(packed.size()));
-            PathTraceGpuNode& dst = packed[size_t(dst_idx)];
-            dst = source;
+        for (int depth = 0; depth < TOP_BFS_DEPTH && head < top_queue.size(); ++depth) {
+            const size_t level_end = top_queue.size();
+            while (head < level_end) {
+                const NodeRef ref = top_queue[head++];
+                const PathTraceGpuNode& source = m_nodes[size_t(ref.src)];
+                assert(ref.dst >= 0 && ref.dst < int(packed.size()));
+                PathTraceGpuNode& dst = packed[size_t(ref.dst)];
+                dst = source;
 
-            if (!source.is_leaf()) {
-                const int left_child_dst = int(next_child_idx);
-                const int right_child_dst = int(next_child_idx + 1);
-                next_child_idx += 2;
-                dst.left_or_first = left_child_dst;
+                if (!source.is_leaf()) {
+                    const int left_child_dst = int(next_child_idx);
+                    const int right_child_dst = int(next_child_idx + 1);
+                    next_child_idx += 2;
+                    dst.left_or_first = left_child_dst;
 
-                const int left_src = source.left_or_first;
-                const int right_src = left_src + 1;
-                if (left_src >= 0 && size_t(left_src) < m_nodes.size()) {
-                    new_indices[size_t(left_src)] = left_child_dst;
-                    queue.push_back(left_src);
-                }
-                if (right_src >= 0 && size_t(right_src) < m_nodes.size()) {
-                    new_indices[size_t(right_src)] = right_child_dst;
-                    queue.push_back(right_src);
+                    const int left_src = source.left_or_first;
+                    const int right_src = left_src + 1;
+                    if (left_src >= 0 && size_t(left_src) < m_nodes.size())
+                        top_queue.push_back({left_src, left_child_dst});
+                    if (right_src >= 0 && size_t(right_src) < m_nodes.size())
+                        top_queue.push_back({right_src, right_child_dst});
                 }
             }
         }
 
-        packed.resize(next_child_idx);
+        if (head >= top_queue.size()) {
+            packed.resize(next_child_idx);
+            return packed;
+        }
+
+        const size_t num_roots = top_queue.size() - head;
+        std::vector<size_t> desc_counts(num_roots, 0);
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, num_roots, 8),
+            [&](const tbb::blocked_range<size_t>& r) {
+                std::vector<int> stack;
+                stack.reserve(64);
+                for (size_t i = r.begin(); i < r.end(); ++i) {
+                    size_t count = 0;
+                    stack.clear();
+                    stack.push_back(top_queue[head + i].src);
+                    while (!stack.empty()) {
+                        const int u = stack.back();
+                        stack.pop_back();
+                        const PathTraceGpuNode& src = m_nodes[size_t(u)];
+                        if (!src.is_leaf()) {
+                            count += 2;
+                            const int left_src = src.left_or_first;
+                            const int right_src = left_src + 1;
+                            if (left_src >= 0 && size_t(left_src) < m_nodes.size())
+                                stack.push_back(left_src);
+                            if (right_src >= 0 && size_t(right_src) < m_nodes.size())
+                                stack.push_back(right_src);
+                        }
+                    }
+                    desc_counts[i] = count;
+                }
+            });
+
+        std::vector<size_t> slab_base(num_roots, 0);
+        size_t total_size = next_child_idx;
+        for (size_t i = 0; i < num_roots; ++i) {
+            slab_base[i] = total_size;
+            total_size += desc_counts[i];
+        }
+        assert(total_size <= packed.size());
+
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, num_roots, 1),
+            [&](const tbb::blocked_range<size_t>& r) {
+                std::vector<NodeRef> local_queue;
+                for (size_t i = r.begin(); i < r.end(); ++i) {
+                    local_queue.clear();
+                    local_queue.reserve(desc_counts[i] + 1);
+                    local_queue.push_back(top_queue[head + i]);
+                    size_t local_next = slab_base[i];
+                    size_t local_head = 0;
+                    while (local_head < local_queue.size()) {
+                        const NodeRef ref = local_queue[local_head++];
+                        const PathTraceGpuNode& source = m_nodes[size_t(ref.src)];
+                        assert(ref.dst >= 0 && ref.dst < int(packed.size()));
+                        PathTraceGpuNode& dst = packed[size_t(ref.dst)];
+                        dst = source;
+
+                        if (!source.is_leaf()) {
+                            const int left_child_dst = int(local_next);
+                            const int right_child_dst = int(local_next + 1);
+                            local_next += 2;
+                            dst.left_or_first = left_child_dst;
+
+                            const int left_src = source.left_or_first;
+                            const int right_src = left_src + 1;
+                            if (left_src >= 0 && size_t(left_src) < m_nodes.size())
+                                local_queue.push_back({left_src, left_child_dst});
+                            if (right_src >= 0 && size_t(right_src) < m_nodes.size())
+                                local_queue.push_back({right_src, right_child_dst});
+                        }
+                    }
+                    assert(local_next == slab_base[i] + desc_counts[i]);
+                }
+            });
+
+        packed.resize(total_size);
         return packed;
     }
 
@@ -224,26 +345,23 @@ private:
 
         AxisBins axis_bins{};
         if (count >= parallel_bin_threshold) {
-            axis_bins = tbb::parallel_reduce(
-                tbb::blocked_range<size_t>(first, first + count, 8192),
-                AxisBins{},
-                [&](const tbb::blocked_range<size_t>& r, AxisBins init) {
-                    accum_range(r.begin(), r.end(), init);
-                    return init;
-                },
-                [&](const AxisBins& lhs, const AxisBins& rhs) {
-                    AxisBins merged = lhs;
-                    for (int k = 0; k < num_valid; ++k) {
-                        const size_t a = size_t(valid_axes[size_t(k)]);
-                        for (size_t b = 0; b < sah_bin_count; ++b) {
-                            if (rhs[a][b].count > 0) {
-                                merged[a][b].count += rhs[a][b].count;
-                                merged[a][b].bounds.include(rhs[a][b].bounds);
-                            }
+            tbb::enumerable_thread_specific<AxisBins> tls_bins;
+            tbb::parallel_for(tbb::blocked_range<size_t>(first, first + count, 8192),
+                [&](const tbb::blocked_range<size_t>& r) {
+                    AxisBins& local_bins = tls_bins.local();
+                    accum_range(r.begin(), r.end(), local_bins);
+                });
+            for (const AxisBins& local : tls_bins) {
+                for (int k = 0; k < num_valid; ++k) {
+                    const size_t a = size_t(valid_axes[size_t(k)]);
+                    for (size_t b = 0; b < sah_bin_count; ++b) {
+                        if (local[a][b].count > 0) {
+                            axis_bins[a][b].count += local[a][b].count;
+                            axis_bins[a][b].bounds.include(local[a][b].bounds);
                         }
                     }
-                    return merged;
-                });
+                }
+            }
         } else {
             accum_range(first, first + count, axis_bins);
         }
@@ -658,14 +776,15 @@ float invalid_vertex_id_bits()
 
 // Packs the primitives in the order of the BVH leaves; pack(source, slot) fills a slot's geometry.
 template<typename Primitive, typename Pack>
-PathTraceGpuScene pack_path_trace_scene(const BvhBuilder& bvh, const std::vector<Primitive>& primitives, Pack pack)
+PathTraceGpuScene pack_path_trace_scene(const BvhBuilder& bvh, const std::vector<Primitive>& primitives, Pack pack, bool with_shadings = true)
 {
     if (bvh.cancelled() || bvh.empty())
         return {};
     const std::vector<PrimInfo>& prims = bvh.prims();
     PathTraceGpuScene packed;
     packed.triangles.resize(prims.size());
-    packed.shadings.resize(prims.size());
+    if (with_shadings)
+        packed.shadings.resize(prims.size());
     packed.original_indices.resize(prims.size());
     tbb::parallel_for(tbb::blocked_range<size_t>(0, prims.size()),
         [&](const tbb::blocked_range<size_t>& range) {
@@ -674,10 +793,12 @@ PathTraceGpuScene pack_path_trace_scene(const BvhBuilder& bvh, const std::vector
                 packed.original_indices[i] = orig_idx;
                 const Primitive& source = primitives[orig_idx];
                 PathTraceGpuTriangle& slot = packed.triangles[i];
-                PathTraceGpuShading& shading = packed.shadings[i];
-                for (Eigen::Index channel = 0; channel < 4; ++channel)
-                    shading.albedo[size_t(channel)] = source.albedo[channel];
-                shading.params = {0.20f, 0.0f, 0.0f, 0.0f};
+                if (with_shadings) {
+                    PathTraceGpuShading& shading = packed.shadings[i];
+                    for (Eigen::Index channel = 0; channel < 4; ++channel)
+                        shading.albedo[size_t(channel)] = source.albedo[channel];
+                    shading.params = {0.20f, 0.0f, 0.0f, 0.0f};
+                }
                 pack(source, slot);
                 slot.a[3] = -1.0f; // default tag_z
                 slot.b[3] = invalid_vertex_id_bits();
@@ -802,7 +923,7 @@ Vec3f path_trace_bead_normal(const PathTraceBead& bead, const Vec3f& point)
     return frame * grad;
 }
 
-PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceTriangle>& triangles, const std::atomic<bool>* cancel_token, bool with_normals)
+PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceTriangle>& triangles, const std::atomic<bool>* cancel_token, bool with_normals, bool with_shadings)
 {
     if (cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))
         return {};
@@ -826,7 +947,7 @@ PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceTriangle
             slot.b[axis] = source.b[axis];
             slot.c[axis] = source.c[axis];
         }
-    });
+    }, with_shadings);
     if (!with_normals || packed.triangles.empty())
         return packed;
     packed.normals.resize(packed.triangles.size());
@@ -840,7 +961,7 @@ PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceTriangle
     return packed;
 }
 
-PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceBead>& beads, const std::atomic<bool>* cancel_token)
+PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceBead>& beads, const std::atomic<bool>* cancel_token, bool with_shadings)
 {
     if (cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))
         return {};
@@ -863,7 +984,7 @@ PathTraceGpuScene build_path_trace_gpu_scene(const std::vector<PathTraceBead>& b
         slot.c[0] = source.flat_half_width();
         slot.c[1] = source.radius();
         slot.c[2] = 0.0f;
-    });
+    }, with_shadings);
 }
 
 } // namespace Slic3r

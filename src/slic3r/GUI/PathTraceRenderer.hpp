@@ -99,6 +99,10 @@ private:
     // Compact material palette (16 B/unique material) and per-primitive 32-bit material IDs.
     std::vector<std::array<float, 4>> m_gpu_materials;
     std::vector<uint32_t> m_gpu_material_indices;
+    // Per-palette extruder ID (SIZE_MAX for fixed materials) and cached opacity in Prepare, enabling O(palette) color updates.
+    std::vector<size_t> m_prepare_material_ext_id;
+    std::vector<float> m_prepare_material_alpha;
+    bool m_scene_has_translucent{false};
     size_t m_preview_color_signature{0};
     std::chrono::steady_clock::time_point m_last_change_time{};
     unsigned int m_gpu_node_buffer{0};
@@ -112,6 +116,10 @@ private:
     unsigned int m_gpu_display_image{0};
     std::unique_ptr<GLShaderProgram> m_filament_layers_shader;
     bool m_filament_layers_shader_failed{false};
+    std::unique_ptr<GLShaderProgram> m_opaque_shader;
+    bool m_opaque_shader_failed{false};
+    std::unique_ptr<GLShaderProgram> m_opaque_filament_layers_shader;
+    bool m_opaque_filament_layers_shader_failed{false};
     // Path tracing is the shading model of this canvas, which waits for the path tracer's shaders to be
     // built, see poll_shaders().
     bool m_waiting_for_shaders{false};
@@ -133,6 +141,7 @@ private:
     bool m_progressive_scale_chosen{false};
     struct History {
         bool valid{false};
+        int read_set{1}; // 0: primary accumulation/aux images, 1: pool->history_images
         size_t scene_signature{0};
         std::array<unsigned int, 2> size{0, 0};
         PathTraceCamera camera;
@@ -213,6 +222,9 @@ private:
         PathTraceGpuScene gpu_scene;
         std::vector<std::array<float, 4>> gpu_materials;
         std::vector<uint32_t> gpu_material_indices;
+        std::vector<size_t> prepare_material_ext_id;
+        std::vector<float> prepare_material_alpha;
+        bool has_translucent{false};
         std::vector<VolumeBlas> volume_blas;
         std::vector<size_t> gpu_tri_vertex_id;
     };
@@ -291,10 +303,13 @@ private:
     bool choose_progressive_scale(uint32_t full_width, uint32_t full_height, float target_sample_ms);
     // Resolves the accumulation of the last pass into the interactive or the full resolution display
     // images, through the denoiser.
-    void resolve_image(GLShaderProgram& shader, bool interactive, uint32_t width, uint32_t height, uint32_t samples);
+    void resolve_image(GLShaderProgram& shader, bool interactive, uint32_t width, uint32_t height, uint32_t samples, int input_set = 0);
     // The path tracing program that walks the layers of opaque filaments, built when first needed;
     // nullptr if it failed to build.
     GLShaderProgram* filament_layers_shader();
+    // Compile-time opaque-only shader specialization (without translucent path/shadow branches),
+    // built asynchronously when needed while the eager shader renders without stalling.
+    GLShaderProgram* opaque_shader(bool is_preview, bool filament_layers);
     // Composites the path traced display images over the rasterized bed and what draw_under draws.
     void render_composite(const std::function<void()>& draw_under);
 };
