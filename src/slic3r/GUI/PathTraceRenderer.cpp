@@ -2585,22 +2585,13 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     int grey_below_move = 0;
     if (m_canvas.m_canvas_type == GLCanvas3D::ECanvasType::CanvasPreview) {
         layer_shading = m_canvas.m_gcode_viewer.get_layer_shading();
-        if (m_layer_moves_signature != geom_signature) {
-            GCodeViewer& viewer = m_canvas.m_gcode_viewer;
-            m_layer_moves.assign(viewer.get_layers_count(), { UINT32_MAX, 0 });
-            for (size_t i = 0; i < viewer.get_vertices_count(); ++i) {
-                const uint32_t layer = viewer.get_gcode_vertex_at(i).layer_id;
-                if (layer < m_layer_moves.size()) {
-                    m_layer_moves[layer][0] = std::min(m_layer_moves[layer][0], uint32_t(i));
-                    m_layer_moves[layer][1] = std::max(m_layer_moves[layer][1], uint32_t(i));
-                }
-            }
-            m_layer_moves_signature = geom_signature;
-        }
-        const auto moves_of = [this](int layer) {
-            if (layer < 0 || size_t(layer) >= m_layer_moves.size() || m_layer_moves[size_t(layer)][0] == UINT32_MAX)
+        const libvgcode::Viewer& raw_viewer = m_canvas.m_gcode_viewer.get_viewer();
+        const size_t layers_count = raw_viewer.get_layers_count();
+        const auto moves_of = [&raw_viewer, layers_count](int layer) {
+            if (layer < 0 || size_t(layer) >= layers_count)
                 return std::array<int, 2>{ 1, 0 };
-            return std::array<int, 2>{ int(m_layer_moves[size_t(layer)][0]), int(m_layer_moves[size_t(layer)][1]) };
+            const libvgcode::Interval r = raw_viewer.get_layer_vertex_range(size_t(layer));
+            return std::array<int, 2>{ int(r[0]), int(r[1]) };
         };
         const std::array<int, 2> lit_0 = moves_of(layer_shading.lit_layers[0]);
         const std::array<int, 2> lit_1 = moves_of(layer_shading.lit_layers[1]);

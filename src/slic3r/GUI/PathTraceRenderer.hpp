@@ -99,10 +99,6 @@ private:
     // Compact material palette (16 B/unique material) and per-primitive 32-bit material IDs.
     std::vector<std::array<float, 4>> m_gpu_materials;
     std::vector<uint32_t> m_gpu_material_indices;
-    // The first and last move of each layer of the toolpaths, for the layer shading, and the geometry
-    // signature they were found for.
-    std::vector<std::array<uint32_t, 2>> m_layer_moves;
-    size_t m_layer_moves_signature{0};
     size_t m_preview_color_signature{0};
     std::chrono::steady_clock::time_point m_last_change_time{};
     unsigned int m_gpu_node_buffer{0};

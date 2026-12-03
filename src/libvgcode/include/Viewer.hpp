@@ -356,6 +356,11 @@ public:
     //
     float get_layer_z(size_t layer_id) const;
     //
+    // Return the inclusive [first, last] vertex id range of the layer with the given id,
+    // or { 0, 0 } if the id is out of bounds.
+    //
+    Interval get_layer_vertex_range(size_t layer_id) const;
+    //
     // Return the list of zs of the detected layers.
     //
     std::vector<float> get_layers_zs() const;
