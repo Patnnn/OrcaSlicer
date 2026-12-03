@@ -166,17 +166,17 @@ private:
     uint32_t m_last_resolved_samples{0};
     uint32_t m_max_samples{2048};
     bool m_is_interactive{false};
-    // Begin and end timestamps of the path tracing dispatches, double buffered. Timestamps, because a
-    // GL_TIME_ELAPSED query around compute dispatches, like a timestamp right after them, can measure
-    // only their submission.
-    std::array<unsigned int, 4> m_gpu_timer_queries{0, 0, 0, 0};
+    static constexpr int GPU_TIMER_SLOTS = 4;
+    // Begin and end timestamps of the path tracing dispatches, ring-buffered across GPU_TIMER_SLOTS
+    // frames so completed queries are read without stalling earlier frames in the pipeline.
+    std::array<unsigned int, 2 * GPU_TIMER_SLOTS> m_gpu_timer_queries{};
     int m_gpu_timer_query_idx{0};
-    bool m_gpu_timer_query_in_flight[2]{false, false};
-    bool m_gpu_timer_is_interactive[2]{false, false};
-    std::array<unsigned int, 2> m_gpu_timer_res[2]{{0, 0}, {0, 0}};
+    std::array<bool, GPU_TIMER_SLOTS> m_gpu_timer_query_in_flight{};
+    std::array<bool, GPU_TIMER_SLOTS> m_gpu_timer_is_interactive{};
+    std::array<std::array<unsigned int, 2>, GPU_TIMER_SLOTS> m_gpu_timer_res{};
     // Tiles dispatched in each timer slot, and whether that dispatch was a short end-of-sample tail.
-    std::array<uint32_t, 2> m_gpu_timer_tiles{0, 0};
-    std::array<bool, 2> m_gpu_timer_short_tail{false, false};
+    std::array<uint32_t, GPU_TIMER_SLOTS> m_gpu_timer_tiles{};
+    std::array<bool, GPU_TIMER_SLOTS> m_gpu_timer_short_tail{};
     float m_gpu_ms_per_tile{0.0f};
     // The mean of the last GPU times of the dispatches, for the overlay only: a single one follows the
     // tiles of its frame and changes too fast to read.
@@ -284,7 +284,7 @@ private:
                                uint32_t max_interactive_width, uint32_t max_interactive_height,
                                size_t geom_signature);
     void update_instances_and_tlas(size_t transform_signature);
-    void read_back_gpu_times(int write_query_idx, int read_query_idx, uint32_t full_width, float min_orbit_scale, float max_orbit_scale, float tile_budget_ms);
+    void read_back_gpu_times(int write_query_idx, uint32_t full_width, float min_orbit_scale, float max_orbit_scale, float tile_budget_ms);
     // Picks the automatic scale of the progressive passes once the GPU time of their tiles is known, and
     // returns whether it changed.
     bool choose_progressive_scale(uint32_t full_width, uint32_t full_height, float target_sample_ms);

@@ -837,9 +837,9 @@ void PathTraceRenderer::release_gl_resources()
     m_gpu_display_size = {0, 0};
     if (m_gpu_timer_queries[0] != 0) {
         glsafe(::glDeleteQueries(GLsizei(m_gpu_timer_queries.size()), m_gpu_timer_queries.data()));
-        m_gpu_timer_queries = {0, 0, 0, 0};
-        m_gpu_timer_query_in_flight[0] = false;
-        m_gpu_timer_query_in_flight[1] = false;
+        m_gpu_timer_queries.fill(0);
+        m_gpu_timer_query_in_flight.fill(false);
+        m_gpu_timer_query_idx = 0;
     }
     if (SharedImagePool* pool = find_shared_pool(m_shared_pool_key)) {
         if (pool->owner == this)
@@ -2224,27 +2224,26 @@ bool PathTraceRenderer::acquire_shared_images(uint32_t full_width, uint32_t full
     return true;
 }
 
-void PathTraceRenderer::read_back_gpu_times(int write_query_idx, int read_query_idx, uint32_t full_width, float min_orbit_scale, float max_orbit_scale, float tile_budget_ms)
+void PathTraceRenderer::read_back_gpu_times(int write_query_idx, uint32_t full_width, float min_orbit_scale, float max_orbit_scale, float tile_budget_ms)
 {
-    // Read back the GPU time of earlier dispatches. The slot about to be reused was written
-    // two frames ago: still unread, it means the GPU runs that far behind, and its time is
-    // waited for rather than dropped. Dropped, it left the scheduler on a stale reading, and
-    // the scheduler kept adding tiles while frames grew past 100 ms.
-    for (const int slot : { write_query_idx, read_query_idx }) {
-        if (!m_gpu_timer_query_in_flight[slot])
+    // Read back the GPU time of earlier dispatches without blocking on frames still in flight.
+    // Only the slot about to be reused (write_query_idx) waits if still unread 4 frames later.
+    for (int offset = 0; offset < GPU_TIMER_SLOTS; ++offset) {
+        const int slot = (write_query_idx + offset) % GPU_TIMER_SLOTS;
+        if (!m_gpu_timer_query_in_flight[size_t(slot)])
             continue;
         GLint available = 1;
-        if (slot == read_query_idx)
-            glsafe(::glGetQueryObjectiv(m_gpu_timer_queries[2 * slot + 1], GL_QUERY_RESULT_AVAILABLE, &available));
+        if (offset > 0)
+            glsafe(::glGetQueryObjectiv(m_gpu_timer_queries[size_t(2 * slot + 1)], GL_QUERY_RESULT_AVAILABLE, &available));
         if (!available)
             continue;
         GLuint64 begin_ns = 0;
         GLuint64 end_ns = 0;
-        glsafe(::glGetQueryObjectui64v(m_gpu_timer_queries[2 * slot], GL_QUERY_RESULT, &begin_ns));
-        glsafe(::glGetQueryObjectui64v(m_gpu_timer_queries[2 * slot + 1], GL_QUERY_RESULT, &end_ns));
+        glsafe(::glGetQueryObjectui64v(m_gpu_timer_queries[size_t(2 * slot)], GL_QUERY_RESULT, &begin_ns));
+        glsafe(::glGetQueryObjectui64v(m_gpu_timer_queries[size_t(2 * slot + 1)], GL_QUERY_RESULT, &end_ns));
         const float elapsed_ms = float(double(end_ns > begin_ns ? end_ns - begin_ns : 0) * 1e-6);
         m_gpu_dispatch_time_ms = elapsed_ms;
-        if (m_gpu_timer_is_interactive[slot]) {
+        if (m_gpu_timer_is_interactive[size_t(slot)]) {
             const bool first_measurement = m_gpu_dispatch_interactive_ms.empty();
             m_gpu_dispatch_interactive_ms.add(elapsed_ms);
             // The cost of an interactive frame follows its pixel count, so the scale that meets
@@ -2252,7 +2251,7 @@ void PathTraceRenderer::read_back_gpu_times(int write_query_idx, int read_query_
             // skipping sub-0.2 ms frames (otherwise fast GPUs freeze at the initial floor); jump
             // most of the way on the first timed frame, then damp upward steps gradually.
             if (elapsed_ms > 0.0f && full_width > 0) {
-                const float measured_scale = float(m_gpu_timer_res[slot][0]) / float(full_width);
+                const float measured_scale = float(m_gpu_timer_res[size_t(slot)][0]) / float(full_width);
                 const float ideal_scale = measured_scale * std::sqrt(8.0f / std::max(elapsed_ms, 0.2f));
                 const float next_scale = ideal_scale < m_dynamic_orbit_scale
                     ? ideal_scale
@@ -2265,11 +2264,11 @@ void PathTraceRenderer::read_back_gpu_times(int write_query_idx, int read_query_
             m_gpu_dispatch_full_res_ms.add(elapsed_ms);
             // Short end-of-sample tails fill too few multiprocessors to extrapolate per-tile cost,
             // unless they still exceeded the frame budget on their own.
-            const bool skip_short = m_gpu_timer_short_tail[slot] && elapsed_ms < tile_budget_ms;
-            if (m_gpu_timer_tiles[slot] > 0 && !skip_short)
-                m_gpu_ms_per_tile = elapsed_ms / float(m_gpu_timer_tiles[slot]);
+            const bool skip_short = m_gpu_timer_short_tail[size_t(slot)] && elapsed_ms < tile_budget_ms;
+            if (m_gpu_timer_tiles[size_t(slot)] > 0 && !skip_short)
+                m_gpu_ms_per_tile = elapsed_ms / float(m_gpu_timer_tiles[size_t(slot)]);
         }
-        m_gpu_timer_query_in_flight[slot] = false;
+        m_gpu_timer_query_in_flight[size_t(slot)] = false;
     }
 }
 
@@ -2775,13 +2774,12 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
 
         if (m_gpu_timer_queries[0] == 0) {
             glsafe(::glGenQueries(GLsizei(m_gpu_timer_queries.size()), m_gpu_timer_queries.data()));
-            m_gpu_timer_query_in_flight[0] = false;
-            m_gpu_timer_query_in_flight[1] = false;
+            m_gpu_timer_query_in_flight.fill(false);
+            m_gpu_timer_query_idx = 0;
         }
 
-        const int read_query_idx = 1 - m_gpu_timer_query_idx;
         const int write_query_idx = m_gpu_timer_query_idx;
-        read_back_gpu_times(write_query_idx, read_query_idx, full_width, quality.min_orbit_scale, quality.max_orbit_scale, quality.tile_budget_ms);
+        read_back_gpu_times(write_query_idx, full_width, quality.min_orbit_scale, quality.max_orbit_scale, quality.tile_budget_ms);
         const auto [updated_w, updated_h] = quantize_orbit_extent(m_dynamic_orbit_scale, full_width, full_height);
         interactive_width = updated_w;
         interactive_height = updated_h;
@@ -3019,7 +3017,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         // driver may write it before they have run, which made a 100 ms frame read as 6 ms.
         glsafe(::glQueryCounter(m_gpu_timer_queries[2 * write_query_idx + 1], GL_TIMESTAMP));
         m_gpu_timer_query_in_flight[write_query_idx] = true;
-        m_gpu_timer_query_idx = read_query_idx;
+        m_gpu_timer_query_idx = (write_query_idx + 1) % GPU_TIMER_SLOTS;
     }
 
     m_canvas.m_frame_profiler.mark("pt trace");
