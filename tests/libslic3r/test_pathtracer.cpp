@@ -436,6 +436,7 @@ void verify_bvh_invariants(const PathTraceGpuScene& scene, size_t expected_prims
         } else {
             REQUIRE(node.left_or_first >= 0);
             const size_t left = size_t(node.left_or_first);
+            REQUIRE((left & 1u) == 0u);
             REQUIRE(left + 1 < scene.nodes.size());
             const PathTraceGpuNode& lc = scene.nodes[left];
             const PathTraceGpuNode& rc = scene.nodes[left + 1];
@@ -449,7 +450,7 @@ void verify_bvh_invariants(const PathTraceGpuScene& scene, size_t expected_prims
             stack.push_back(uint32_t(left + 1));
         }
     }
-    REQUIRE(visited_nodes == scene.nodes.size());
+    REQUIRE(visited_nodes == (scene.nodes.size() > 1 ? scene.nodes.size() - 1 : 1));
     REQUIRE(leaf_prim_sum == expected_prims);
 }
 

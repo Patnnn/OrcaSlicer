@@ -94,19 +94,22 @@ public:
     // Primitive entries sorted in leaf order; PrimInfo::index maps each slot back to the source array.
     const std::vector<PrimInfo>& prims() const { return m_prims; }
 
-    // Nodes flattened breadth first so that the children of each inner node remain contiguous.
+    // Nodes flattened breadth first so that the children of each inner node remain contiguous and even-aligned.
     std::vector<PathTraceGpuNode> pack_nodes() const
     {
         if (m_nodes.empty())
             return {};
-        std::vector<PathTraceGpuNode> packed(m_nodes.size());
+        if (m_nodes[0].is_leaf())
+            return {m_nodes[0]};
+        std::vector<PathTraceGpuNode> packed(m_nodes.size() + 1);
         std::vector<int> new_indices(m_nodes.size(), -1);
         std::vector<int> queue;
         queue.reserve(m_nodes.size());
 
         new_indices[0] = 0;
         queue.push_back(0);
-        size_t next_child_idx = 1;
+        // Slot 1 stays zero-initialized alignment padding so every child pair lands on an even index.
+        size_t next_child_idx = 2;
         size_t head = 0;
 
         while (head < queue.size()) {
@@ -136,7 +139,7 @@ public:
             }
         }
 
-        packed.resize(next_child_idx > 1 ? next_child_idx : 1);
+        packed.resize(next_child_idx);
         return packed;
     }
 

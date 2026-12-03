@@ -1222,6 +1222,8 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
     // Appends a bottom level BVH of Preview to the scene, its node and primitive indices offset to
     // their place there. Toolpaths and seam markers have no vertex normals.
     const auto append_blas = [&result](PathTraceGpuScene& local) {
+        if (local.nodes.size() > 1 && (result.gpu_scene.nodes.size() & 1u) != 0u)
+            result.gpu_scene.nodes.emplace_back();
         VolumeBlas blas;
         blas.root_node = uint32_t(result.gpu_scene.nodes.size());
         blas.node_count = uint32_t(local.nodes.size());
@@ -1229,8 +1231,12 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
         blas.tri_count = uint32_t(local.triangles.size());
         blas.local_bounds_min = Vec3f(local.nodes[0].bounds_min[0], local.nodes[0].bounds_min[1], local.nodes[0].bounds_min[2]);
         blas.local_bounds_max = Vec3f(local.nodes[0].bounds_max[0], local.nodes[0].bounds_max[1], local.nodes[0].bounds_max[2]);
-        for (PathTraceGpuNode& node : local.nodes)
-            node.left_or_first += int32_t(node.is_leaf() ? blas.tri_offset : blas.root_node);
+        for (PathTraceGpuNode& node : local.nodes) {
+            if (node.is_leaf())
+                node.left_or_first += int32_t(blas.tri_offset);
+            else if (node.left_or_first >= 0)
+                node.left_or_first += int32_t(blas.root_node);
+        }
         result.gpu_scene.nodes.insert(result.gpu_scene.nodes.end(), local.nodes.begin(), local.nodes.end());
         result.gpu_scene.triangles.insert(result.gpu_scene.triangles.end(), local.triangles.begin(), local.triangles.end());
         result.gpu_scene.shadings.insert(result.gpu_scene.shadings.end(), local.shadings.begin(), local.shadings.end());
@@ -1332,6 +1338,8 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
             if (local_scene.nodes.empty() || local_scene.triangles.empty())
                 continue;
 
+            if (local_scene.nodes.size() > 1 && (result.gpu_scene.nodes.size() & 1u) != 0u)
+                result.gpu_scene.nodes.emplace_back();
             const uint32_t cur_node_offset = uint32_t(result.gpu_scene.nodes.size());
             const uint32_t cur_tri_offset = uint32_t(result.gpu_scene.triangles.size());
 
@@ -1396,6 +1404,8 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
         if (plate_scene.nodes.empty() || plate_scene.triangles.empty())
             continue;
 
+        if (plate_scene.nodes.size() > 1 && (result.gpu_scene.nodes.size() & 1u) != 0u)
+            result.gpu_scene.nodes.emplace_back();
         const uint32_t cur_node_offset = uint32_t(result.gpu_scene.nodes.size());
         const uint32_t cur_tri_offset = uint32_t(result.gpu_scene.triangles.size());
         for (auto& node : plate_scene.nodes) {
@@ -1748,13 +1758,13 @@ void PathTraceRenderer::update_instances_and_tlas(size_t transform_signature)
 
     std::vector<PathTraceGpuNode> tlas_gpu_nodes;
     if (!tlas_build_nodes.empty()) {
-        tlas_gpu_nodes.resize(2 * tlas_build_nodes.size() + 2);
+        tlas_gpu_nodes.resize(tlas_build_nodes.size() > 1 ? tlas_build_nodes.size() + 1 : 1);
         std::vector<int> new_indices(tlas_build_nodes.size(), -1);
         std::vector<int> queue;
         queue.reserve(tlas_build_nodes.size());
         queue.push_back(0);
         new_indices[0] = 0;
-        size_t next_child_idx = 1;
+        size_t next_child_idx = tlas_build_nodes.size() > 1 ? 2 : 1;
         size_t head = 0;
 
         while (head < queue.size()) {
@@ -1789,7 +1799,7 @@ void PathTraceRenderer::update_instances_and_tlas(size_t transform_signature)
                 }
             }
         }
-        tlas_gpu_nodes.resize(next_child_idx > 1 ? next_child_idx : 1);
+        tlas_gpu_nodes.resize(next_child_idx);
     }
 
     if (m_gpu_tlas_buffer == 0)
