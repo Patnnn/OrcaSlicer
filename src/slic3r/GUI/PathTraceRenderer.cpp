@@ -857,6 +857,8 @@ void PathTraceRenderer::forget_uploads()
     m_transform_signature = 0;
     m_requested_signature = 0;
     clear_and_shrink(m_gpu_instances);
+    m_any_instance_partly_inside = false;
+    m_any_instance_slice_error = false;
     m_history.valid = false;
     reset_accumulation();
 }
@@ -1604,6 +1606,8 @@ void PathTraceRenderer::extract_prepare_volumes(
 void PathTraceRenderer::update_instances_and_tlas(size_t transform_signature)
 {
     m_gpu_instances.clear();
+    m_any_instance_partly_inside = false;
+    m_any_instance_slice_error = false;
     // The flags are those of the object views (pathtrace.comp, slope_active).
     const auto add_instance = [this](const VolumeBlas& blas, const Transform3d& world_trafo, uint32_t flags) {
         PathTraceGpuInstance inst;
@@ -1664,10 +1668,13 @@ void PathTraceRenderer::update_instances_and_tlas(size_t transform_signature)
         if (v == nullptr || !v->is_active || !draws_volume(*v))
             continue;
         const auto it = part_blases.find(pathtrace_part_key(*v));
-        if (it != part_blases.end())
+        if (it != part_blases.end()) {
+            m_any_instance_partly_inside = m_any_instance_partly_inside || v->partly_inside;
+            m_any_instance_slice_error = m_any_instance_slice_error || v->slice_error;
             add_instance(*it->second, v->world_matrix(), (v->partly_inside ? INSTANCE_PARTLY_INSIDE : 0u) |
                                                          (v->is_wipe_tower ? INSTANCE_WIPE_TOWER : 0u) |
                                                          (v->slice_error ? INSTANCE_SLICE_ERROR : 0u));
+        }
     }
 
     if (m_gpu_instance_buffer == 0)
@@ -2823,6 +2830,12 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         compute_shader->set_uniform("grey_below_move", grey_below_move);
         compute_shader->set_uniform("layer_dim", layer_shading.dim_brightness);
         compute_shader->set_uniform("kept_vertex", layer_shading.kept_vertex);
+        const bool any_object_tint = object_views &&
+            (slope_active ||
+             m_any_instance_slice_error ||
+             (m_any_instance_partly_inside && print_volume.type >= 0) ||
+             printable_heights[0] >= 1.0f);
+        compute_shader->set_uniform("any_object_tint", any_object_tint);
         compute_shader->set_uniform("slope_active", slope_active);
         compute_shader->set_uniform("slope_normal_z", slope_normal_z);
         compute_shader->set_uniform("slope_up", slope_up);

@@ -148,6 +148,7 @@ uniform bool glossy_toolpaths;
 // overhangs below slope_normal_z and the bed contact, the parts of an object partly outside the print
 // volume (print_volume_type -1 off, 0 rectangle, 1 circle), and with two extruders (x >= 1) the band
 // between their printable heights y and z. The flags of an object are in its local_to_world[3].x.
+uniform bool any_object_tint;
 uniform bool slope_active;
 uniform float slope_normal_z;
 uniform vec3 slope_up;
@@ -1700,7 +1701,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
             if (depth == 0 && trans == 0)
                 throughput *= dim;
         }
-        if (!is_preview_canvas && depth == 0 && trans == 0)
+        if (any_object_tint && depth == 0 && trans == 0)
             albedo = object_view_tint(albedo, hit);
         // The filament of the surface guides the denoiser and the reprojection: what the walk adds up
         // differs from sample to sample.

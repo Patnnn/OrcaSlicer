@@ -160,6 +160,8 @@ private:
     };
     std::vector<VolumeBlas> m_volume_blas;
     std::vector<PathTraceGpuInstance> m_gpu_instances;
+    bool m_any_instance_partly_inside{false};
+    bool m_any_instance_slice_error{false};
     uint32_t m_gpu_samples{0};
     uint32_t m_last_resolved_samples{0};
     uint32_t m_max_samples{2048};
