@@ -124,6 +124,13 @@ uniform vec3 light_direction_uniform;
 uniform vec3 fill_direction_uniform;
 uniform bool shadows_enabled;
 uniform bool is_preview_canvas;
+#if defined(PT_PREPARE)
+const bool PT_IS_PREVIEW = false;
+#elif defined(PT_PREVIEW)
+const bool PT_IS_PREVIEW = true;
+#else
+#define PT_IS_PREVIEW is_preview_canvas
+#endif
 // Seen from below, the rasterizer draws the bed see-through: the path tracer leaves it out.
 uniform bool bed_hidden;
 // The layers greyed or dimmed around the ones the sliders show, as the rasterized preview draws them
@@ -712,8 +719,10 @@ void closest_leaf_test(uint i, Ray local_ray, float loc_scale, uint inst_idx, in
     float opacity = tri.opacity;
     if (opacity < 0.005)
         return;
+#ifndef PT_OPAQUE_ONLY
     if (g_only_opaque && tri.tag_z >= -1.5 && opacity < OPAQUE_OPACITY)
         return;
+#endif
     vec2 bary;
     float det;
     float t_local = intersect_triangle(tri, local_ray.origin, local_ray.direction, EDGE_TOLERANCE, bary, det);
@@ -748,6 +757,18 @@ bool shadow_leaf_test(uint i, Ray local_ray, float loc_scale)
     // The markers, travels and wipes of the preview cast no shadow.
     if (opacity < 0.01 || opacity > OVERLAY_OPACITY)
         return false;
+#ifdef PT_OPAQUE_ONLY
+    vec2 bary;
+    float det;
+    float t_local = intersect_triangle(tri, local_ray.origin, local_ray.direction, EDGE_TOLERANCE, bary, det);
+    if (t_local < ray_epsilon)
+        return false;
+    float t_world = t_local / loc_scale;
+    if (g_has_clipping && tri.tag_z > -1.5 && (t_world < g_clip_near || t_world > g_clip_far))
+        return false;
+    g_sh_blocked = true;
+    return true;
+#else
     bool opaque = opacity >= OPAQUE_OPACITY;
     vec2 bary;
     float det;
@@ -779,6 +800,7 @@ bool shadow_leaf_test(uint i, Ray local_ray, float loc_scale)
         return true;
     }
     return g_sh_hits >= g_sh_max_hits;
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -918,9 +940,13 @@ void closest_bead_test(uint i, Ray local_ray, float loc_scale, uint inst_idx, in
     float opacity = bead.opacity;
     if (opacity < 0.005)
         return;
+#ifdef PT_OPAQUE_ONLY
+    bool translucent = false;
+#else
     bool translucent = opacity < OPAQUE_OPACITY;
     if (g_only_opaque && translucent)
         return;
+#endif
     // The closest hit so far is a bead of this instance: a tie with it goes to the later move.
     bool tie = hit.inst_index == inst_idx && hit.tri_index != NO_HIT;
     float t_hit = hit.distance * loc_scale;
@@ -933,8 +959,10 @@ void closest_bead_test(uint i, Ray local_ray, float loc_scale, uint inst_idx, in
     if (!bead_interval(br, t_limit, sees_inside ? near_limit : -FLT_BIG, t_in, t_out))
         return;
     bool inside = t_in < near_limit;
+#ifndef PT_OPAQUE_ONLY
     if (inside && translucent)
         g_bead_far = max(g_bead_far, t_out / loc_scale);
+#endif
     if (g_layer_march && !inside && g_layer_inside)
         return;
     bool replaces_entry = g_layer_march && inside && !g_layer_inside;
@@ -967,6 +995,20 @@ bool shadow_bead_test(uint i, Ray local_ray, float loc_scale)
     float opacity = bead.opacity;
     if (opacity < 0.01)
         return false;
+#ifdef PT_OPAQUE_ONLY
+    BeadRay br = bead_ray(bead, local_ray.origin, local_ray.direction);
+    float t_in;
+    float t_out;
+    if (!bead_interval(br, FLT_BIG, -FLT_BIG, t_in, t_out))
+        return false;
+    if (t_in < ray_epsilon)
+        return false;
+    float t_world = t_in / loc_scale;
+    if (g_has_clipping && (t_world < g_clip_near || t_world > g_clip_far))
+        return false;
+    g_sh_blocked = true;
+    return true;
+#else
     bool opaque = opacity >= OPAQUE_OPACITY;
     BeadRay br = bead_ray(bead, local_ray.origin, local_ray.direction);
     float t_in;
@@ -1006,6 +1048,7 @@ bool shadow_bead_test(uint i, Ray local_ray, float loc_scale)
         return true;
     }
     return g_sh_hits >= g_sh_max_hits;
+#endif
 }
 
 // Traverses one bottom level BVH. The current node stays in registers and the far child of an
@@ -1019,7 +1062,8 @@ bool traverse_blas(int mode, uint root, bool is_print_inst, bool beads, uint ins
         return false;
 
     bool clip_inst = g_has_clipping && is_print_inst;
-    bool z_cull = g_has_z_filter && is_preview_canvas && is_print_inst;
+    bool z_cull = g_has_z_filter && PT_IS_PREVIEW && is_print_inst;
+    bool use_beads = PT_IS_PREVIEW && beads;
     float t_near = clip_inst ? max(g_clip_near * loc_scale, ray_epsilon) : ray_epsilon;
     float clip_far = clip_inst ? g_clip_far * loc_scale : FLT_BIG;
     if (clip_far < t_near)
@@ -1028,7 +1072,7 @@ bool traverse_blas(int mode, uint root, bool is_print_inst, bool beads, uint ins
 
     BvhNode node = nodes[root];
     // A bead tied with the closest hit lies up to BEAD_TIE behind it, a marker or a wipe up to its bias.
-    float tie_reach = beads ? BEAD_TIE : 0.0;
+    float tie_reach = use_beads ? BEAD_TIE : 0.0;
     if (node_entry(node, z_cull, local_inv_dir, origin_inv, t_near, min(clip_far, (hit.distance + g_hit_slack) * loc_scale + tie_reach)) < 0.0)
         return false;
 
@@ -1066,11 +1110,11 @@ bool traverse_blas(int mode, uint root, bool is_print_inst, bool beads, uint ins
             uint first = uint(node.left_or_first);
             for (uint i = first; i < first + count; ++i) {
                 if (mode == TRAVERSE_CLOSEST) {
-                    if (beads)
+                    if (use_beads)
                         closest_bead_test(i, local_ray, loc_scale, inst_idx, hit);
                     else
                         closest_leaf_test(i, local_ray, loc_scale, inst_idx, hit);
-                } else if (beads ? shadow_bead_test(i, local_ray, loc_scale) : shadow_leaf_test(i, local_ray, loc_scale)) {
+                } else if (use_beads ? shadow_bead_test(i, local_ray, loc_scale) : shadow_leaf_test(i, local_ray, loc_scale)) {
                     return true;
                 }
             }
@@ -1117,7 +1161,7 @@ void traverse_scene(int mode, Ray ray, inout Hit hit)
     if (instance_count <= 0)
         return;
     setup_clip_interval(ray);
-    g_hit_slack = mode == TRAVERSE_CLOSEST && is_preview_canvas ? OVERLAY_MAX_BIAS : 0.0;
+    g_hit_slack = mode == TRAVERSE_CLOSEST && PT_IS_PREVIEW ? OVERLAY_MAX_BIAS : 0.0;
     vec3 inv_dir = 1.0 / safe_ray_dir3(ray.direction);
     vec3 origin_inv = ray.origin * inv_dir;
 
@@ -1208,7 +1252,7 @@ bool intersect_scene(Ray ray, inout Hit hit)
     vec3 local_position;
     hit.chord = 0.0;
     uvec4 packed_normals = uvec4(0u);
-    hit.bead = instances[hit.inst_index].bounds_min.w > 1.5;
+    hit.bead = PT_IS_PREVIEW && (instances[hit.inst_index].bounds_min.w > 1.5);
     if (hit.bead) {
         // A bead: its exact surface point, normal and path length, from the ray in its frame.
         Ray local_ray = ray;
@@ -1243,7 +1287,7 @@ bool intersect_scene(Ray ray, inout Hit hit)
         else
             raw_normal = cross(edge1, edge2);
         local_position = tri.a.xyz + hit.bary.x * edge1 + hit.bary.y * edge2;
-        if (has_vertex_normals)
+        if (!PT_IS_PREVIEW && has_vertex_normals)
             packed_normals = vertex_normals[hit.tri_index];
     }
     vec3 local_shading = raw_normal;
@@ -1454,7 +1498,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
     int depth = 0;
     int trans = 0;
     float alpha_floor = 0.0;
-    int max_trans = g_interactive ? (is_preview_canvas ? 8 : 6) : max(max_trans_bounces, 4);
+    int max_trans = g_interactive ? (PT_IS_PREVIEW ? 8 : 6) : max(max_trans_bounces, 4);
     Ray r = ray;
     bool done = false;
     // Where the ray entered the fused translucent beads it is in, and the path its front took, or
@@ -1524,7 +1568,9 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
         g_layer_march = layers_marching;
         g_layer_inside = false;
         g_only_instance = probe != PROBE_NONE ? probe_inst : NO_HIT;
+#ifndef PT_OPAQUE_ONLY
         g_bead_far = -1.0;
+#endif
         bool has_hit = intersect_scene(r, hit);
         g_only_instance = NO_HIT;
         g_only_opaque = false;
@@ -1590,6 +1636,9 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
                 layer_shading(layer_color, triangles[hit.tri_index].vertex_id);
                 vec3 layer_reflect;
                 vec3 layer_through;
+#ifdef PT_OPAQUE_ONLY
+                filament_layer(layer_color, thickness * layers_cos, layer_reflect, layer_through);
+#else
                 if (hit.opacity >= OPAQUE_OPACITY) {
                     filament_layer(layer_color, thickness * layers_cos, layer_reflect, layer_through);
                 } else {
@@ -1597,6 +1646,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
                     layer_reflect = saunderson_inside((1.0 - straight) * diffuse_reflect_share(hit.opacity) * layer_color);
                     layer_through = wall_transmittance(layer_color, hit.opacity, thickness);
                 }
+#endif
                 vec3 denominator = 1.0 - layers_reflect * layer_reflect;
                 layers_reflect += layers_through * layers_through * layer_reflect / denominator;
                 layers_through *= layer_through / denominator;
@@ -1628,6 +1678,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
         // The closest hit lies inside a bead only if the ray started inside that bead, as that
         // bead's entry would be closer otherwise, so this needs no further query. Go on from just
         // behind the face: markers and opaque beads may lie further inside.
+#ifndef PT_OPAQUE_ONLY
         if (has_hit && hit.bead && hit.opacity < OPAQUE_OPACITY && g_bead_far > hit.distance + BEAD_TIE) {
             r.origin += r.direction * (hit.distance + BEAD_TIE);
             continue;
@@ -1638,6 +1689,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
             vec3 extinction = straight_extinction(hit.opacity) + dye_extinction(read_shading_vec4(hit.tri_index).rgb);
             throughput *= exp(-extinction * (PREPARE_INFILL_DENSITY * hit.distance));
         }
+#endif
 
         if (!has_hit) {
             if (chain)
@@ -1713,7 +1765,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
         int sss = shading_sss_mode(sh);
         float roughness = shading_roughness(sh, sss);
         float alpha = max(roughness * roughness, alpha_floor);
-        if (toolpath && is_preview_canvas && !glossy_toolpaths)
+        if (toolpath && PT_IS_PREVIEW && !glossy_toolpaths)
             alpha = max(alpha, SOFT_TOOLPATH_ALPHA);
         vec3 v = -r.direction;
         vec3 ng = hit.normal;
@@ -1723,7 +1775,11 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
 
         if (step == 0) {
             aux_normal_depth = vec4(ns, hit.distance);
+#ifdef PT_OPAQUE_ONLY
+            aux_albedo = vec4(clamp(guide_albedo, vec3(0.0), vec3(1.0)), CLASS_OPAQUE);
+#else
             aux_albedo = vec4(clamp(guide_albedo, vec3(0.0), vec3(1.0)), opacity < OPAQUE_OPACITY ? CLASS_TRANSLUCENT : CLASS_OPAQUE);
+#endif
         }
 
         if (marker) {
@@ -1736,6 +1792,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
 
         vec3 l = key_light_dir(step);
 
+#ifndef PT_OPAQUE_ONLY
         if (opacity < OPAQUE_OPACITY) {
             // Translucent filament: a dielectric interface over a wall that lets part of the light
             // straight through and diffuses the rest in the filament color. A printed wall is a thin
@@ -1757,7 +1814,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
             float straight = exp(-straight_extinction(opacity) * wall);
             vec3 tint = exp(-dye_extinction(albedo) * wall);
             float reflect_share = diffuse_reflect_share(opacity);
-            bool matte = is_preview_canvas && !glossy_toolpaths;
+            bool matte = PT_IS_PREVIEW && !glossy_toolpaths;
             bool lit_front = dot(l, ng) > 0.0;
             vec3 shadow_origin = lit_front ? offset_ray(hit.lifted_position, ng) : offset_ray(hit.position, -ng);
 
@@ -1855,6 +1912,7 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
             r.direction = next;
             continue;
         }
+#endif
 
         // Opaque filament.
         chain = false;

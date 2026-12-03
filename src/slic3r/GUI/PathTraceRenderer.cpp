@@ -502,16 +502,20 @@ float preview_overlay_opacity(const libvgcode::PathVertex& v)
     return 2.0f + (v.is_option() ? 0.1f : v.is_wipe() ? 0.05f : 0.0f);
 }
 
-// The path tracer's two programs, which the shader manager builds in the background; nullptr where one is
+// The path tracer's programs, which the shader manager builds in the background; nullptr where one is
 // missing.
-std::array<GLShaderProgram*, 2> pathtrace_shaders()
+std::array<GLShaderProgram*, 3> pathtrace_shaders()
 {
-    return {wxGetApp().get_shader("pathtrace_compute"), wxGetApp().get_shader("pathtrace_denoise")};
+    return {
+        wxGetApp().get_shader("pathtrace_compute_prepare"),
+        wxGetApp().get_shader("pathtrace_compute_preview"),
+        wxGetApp().get_shader("pathtrace_denoise")
+    };
 }
 
 bool pathtrace_shaders_built()
 {
-    const std::array<GLShaderProgram*, 2> shaders = pathtrace_shaders();
+    const std::array<GLShaderProgram*, 3> shaders = pathtrace_shaders();
     return std::all_of(shaders.begin(), shaders.end(),
                        [](const GLShaderProgram* s) { return s != nullptr && !s->is_building() && s->get_id() != 0; });
 }
@@ -672,7 +676,7 @@ bool PathTraceRenderer::is_available()
     if (!OpenGLManager::get_gl_info().is_detected() || !wxGetApp().is_gl_version_greater_or_equal_to(4, 3))
         return false;
     // A program that failed to build has no id.
-    const std::array<GLShaderProgram*, 2> shaders = pathtrace_shaders();
+    const std::array<GLShaderProgram*, 3> shaders = pathtrace_shaders();
     return std::all_of(shaders.begin(), shaders.end(),
                        [](const GLShaderProgram* s) { return s != nullptr && (s->is_building() || s->get_id() != 0); });
 }
@@ -685,8 +689,10 @@ void PathTraceRenderer::poll_shaders()
         m_waiting_for_shaders = false;
         return;
     }
-    for (GLShaderProgram* shader : pathtrace_shaders())
-        shader->poll_build();
+    for (GLShaderProgram* shader : pathtrace_shaders()) {
+        if (shader != nullptr)
+            shader->poll_build();
+    }
     if (!pathtrace_shaders_built() && is_available()) {
         if (!m_waiting_for_shaders) {
             // Only a build that takes a while is worth a notification, one for all the canvases waiting.
@@ -768,6 +774,8 @@ PathTraceRenderer::~PathTraceRenderer()
     // Without a current OpenGL context release_gl_resources() was not called, and the program is left to
     // the context, as the other GL objects are.
     (void) m_filament_layers_shader.release();
+    (void) m_opaque_shader.release();
+    (void) m_opaque_filament_layers_shader.release();
 }
 
 // The program is built the first time the preference asks for it, which takes the driver seconds where it
@@ -779,7 +787,7 @@ GLShaderProgram* PathTraceRenderer::filament_layers_shader()
         GLShaderProgram::ShaderFilenames filenames{};
         filenames[static_cast<size_t>(GLShaderProgram::EShaderType::Compute)] = "430/pathtrace.comp";
         auto shader = std::make_unique<GLShaderProgram>();
-        if (shader->start_init_from_files("pathtrace_compute_filament_layers", filenames, { std::string_view("FILAMENT_LAYERS") })) {
+        if (shader->start_init_from_files("pathtrace_compute_filament_layers", filenames, { std::string_view("PT_PREVIEW"), std::string_view("FILAMENT_LAYERS") })) {
             m_filament_layers_shader = std::move(shader);
             // Only a build that takes a while is worth a notification.
             if (NotificationManager* notifications = wxGetApp().plater() != nullptr ? wxGetApp().plater()->get_notification_manager() : nullptr)
@@ -802,13 +810,45 @@ GLShaderProgram* PathTraceRenderer::filament_layers_shader()
     return m_filament_layers_shader.get();
 }
 
+GLShaderProgram* PathTraceRenderer::opaque_shader(bool is_preview, bool filament_layers)
+{
+    auto& slot = filament_layers ? m_opaque_filament_layers_shader : m_opaque_shader;
+    auto& failed = filament_layers ? m_opaque_filament_layers_shader_failed : m_opaque_shader_failed;
+    if (slot == nullptr && !failed) {
+        GLShaderProgram::ShaderFilenames filenames{};
+        filenames[static_cast<size_t>(GLShaderProgram::EShaderType::Compute)] = "430/pathtrace.comp";
+        auto shader = std::make_unique<GLShaderProgram>();
+        const std::string_view mode_def = is_preview ? std::string_view("PT_PREVIEW") : std::string_view("PT_PREPARE");
+        const bool started = filament_layers
+            ? shader->start_init_from_files("pathtrace_compute_preview_layers_opaque", filenames, { mode_def, std::string_view("FILAMENT_LAYERS"), std::string_view("PT_OPAQUE_ONLY") })
+            : shader->start_init_from_files(is_preview ? "pathtrace_compute_preview_opaque" : "pathtrace_compute_prepare_opaque", filenames, { mode_def, std::string_view("PT_OPAQUE_ONLY") });
+        if (started) {
+            slot = std::move(shader);
+        } else {
+            failed = true;
+        }
+    }
+    if (slot != nullptr && slot->is_building()) {
+        if (!slot->poll_build()) {
+            m_canvas.schedule_extra_frame(100);
+            return nullptr;
+        }
+        if (slot->get_id() == 0) {
+            slot.reset();
+            failed = true;
+        }
+    }
+    return slot.get();
+}
+
 bool PathTraceRenderer::has_gpu_resources() const
 {
     return m_gpu_node_buffer != 0 || m_gpu_triangle_buffer != 0 ||
            m_gpu_shading_buffer != 0 || m_gpu_material_buffer != 0 || m_gpu_normal_buffer != 0 ||
            m_gpu_instance_buffer != 0 || m_gpu_tlas_buffer != 0 ||
            m_gpu_display_image != 0 || m_gpu_trans_display_image != 0 ||
-           m_gpu_timer_queries[0] != 0 || m_filament_layers_shader != nullptr;
+           m_gpu_timer_queries[0] != 0 || m_filament_layers_shader != nullptr ||
+           m_opaque_shader != nullptr || m_opaque_filament_layers_shader != nullptr;
 }
 
 void PathTraceRenderer::release_gl_resources()
@@ -817,6 +857,10 @@ void PathTraceRenderer::release_gl_resources()
         close_shader_notification(NotificationType::PathTraceFilamentLayersBuilding);
     m_filament_layers_shader.reset();
     m_filament_layers_shader_failed = false;
+    m_opaque_shader.reset();
+    m_opaque_shader_failed = false;
+    m_opaque_filament_layers_shader.reset();
+    m_opaque_filament_layers_shader_failed = false;
     if (m_gpu_node_buffer != 0 || m_gpu_triangle_buffer != 0 ||
         m_gpu_shading_buffer != 0 || m_gpu_material_buffer != 0 ||
         m_gpu_instance_buffer != 0 || m_gpu_tlas_buffer != 0 || m_gpu_normal_buffer != 0) {
@@ -2826,8 +2870,12 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     m_max_samples = quality.cfg_max_samples;
     m_is_interactive = interactive;
 
-    // Both are built, see is_selected().
-    GLShaderProgram* compute_shader = filament_layers ? filament_layers_shader() : wxGetApp().get_shader("pathtrace_compute");
+    // All baseline variants are built, see is_selected(). Use PT_OPAQUE_ONLY once compiled when
+    // no translucent material is present, without delaying frames while it compiles.
+    const bool is_preview = (m_canvas.m_canvas_type == GLCanvas3D::ECanvasType::CanvasPreview);
+    GLShaderProgram* compute_shader = !m_scene_has_translucent ? opaque_shader(is_preview, filament_layers) : nullptr;
+    if (compute_shader == nullptr)
+        compute_shader = filament_layers ? filament_layers_shader() : wxGetApp().get_shader(is_preview ? "pathtrace_compute_preview" : "pathtrace_compute_prepare");
     GLShaderProgram* denoise_shader = wxGetApp().get_shader("pathtrace_denoise");
 
     if (m_shared_pool_key == nullptr && m_canvas.m_context != nullptr)

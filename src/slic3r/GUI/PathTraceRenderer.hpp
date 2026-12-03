@@ -116,6 +116,10 @@ private:
     unsigned int m_gpu_display_image{0};
     std::unique_ptr<GLShaderProgram> m_filament_layers_shader;
     bool m_filament_layers_shader_failed{false};
+    std::unique_ptr<GLShaderProgram> m_opaque_shader;
+    bool m_opaque_shader_failed{false};
+    std::unique_ptr<GLShaderProgram> m_opaque_filament_layers_shader;
+    bool m_opaque_filament_layers_shader_failed{false};
     // Path tracing is the shading model of this canvas, which waits for the path tracer's shaders to be
     // built, see poll_shaders().
     bool m_waiting_for_shaders{false};
@@ -303,6 +307,9 @@ private:
     // The path tracing program that walks the layers of opaque filaments, built when first needed;
     // nullptr if it failed to build.
     GLShaderProgram* filament_layers_shader();
+    // Compile-time opaque-only shader specialization (without translucent path/shadow branches),
+    // built asynchronously when needed while the eager shader renders without stalling.
+    GLShaderProgram* opaque_shader(bool is_preview, bool filament_layers);
     // Composites the path traced display images over the rasterized bed and what draw_under draws.
     void render_composite(const std::function<void()>& draw_under);
 };
