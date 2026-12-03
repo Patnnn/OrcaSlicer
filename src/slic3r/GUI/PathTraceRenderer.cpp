@@ -859,6 +859,7 @@ void PathTraceRenderer::forget_uploads()
     clear_and_shrink(m_gpu_instances);
     m_any_instance_partly_inside = false;
     m_any_instance_slice_error = false;
+    m_prev_tiles_per_frame = 0;
     m_history.valid = false;
     reset_accumulation();
 }
@@ -921,6 +922,7 @@ void PathTraceRenderer::free_cpu_scene()
     clear_and_shrink(m_gpu_material_indices);
     clear_and_shrink(m_volume_blas);
     clear_and_shrink(m_gpu_tri_vertex_id);
+    m_prev_tiles_per_frame = 0;
 }
 
 void PathTraceRenderer::reset_accumulation()
@@ -2656,7 +2658,9 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         if (m_progressive_scale_chosen)
             m_progressive_scale = quality.resolution_scale;
     }
-    const bool recent_change = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - m_last_change_time).count() < 150;
+    constexpr int64_t INTERACTIVE_HYSTERESIS_MS = 80;
+    const int64_t since_change_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - m_last_change_time).count();
+    const bool recent_change = since_change_ms < INTERACTIVE_HYSTERESIS_MS;
     const bool interactive = m_canvas.m_camera_movement || m_canvas.m_mouse.dragging || m_canvas.m_gizmos.is_dragging() || recent_change;
 
     m_max_samples = quality.cfg_max_samples;
@@ -2893,7 +2897,19 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             m_gpu_samples = 1;
             m_tile_cursor = 0;
             m_last_resolved_samples = 0;
-            m_tiles_per_frame = 4u;
+            const uint32_t full_tiles_x = (full_width + PT_TILE_SIZE - 1u) / PT_TILE_SIZE;
+            const uint32_t full_tiles_y = (full_height + PT_TILE_SIZE - 1u) / PT_TILE_SIZE;
+            const uint32_t full_total_tiles = std::max(1u, full_tiles_x * full_tiles_y);
+            uint32_t warm_tiles = m_prev_tiles_per_frame > 0u ? std::max(4u, m_prev_tiles_per_frame / 2u) : 4u;
+            if (!m_gpu_dispatch_interactive_ms.empty() && interactive_width > 0u && interactive_height > 0u) {
+                const float est_full_ms = std::max(0.1f, m_gpu_dispatch_interactive_ms.value()) *
+                    (float(full_width) * float(full_height) / (float(interactive_width) * float(interactive_height)));
+                const uint32_t est_tiles = std::clamp(
+                    uint32_t(std::floor(0.5f * float(full_total_tiles) * quality.tile_budget_ms / est_full_ms)),
+                    4u, full_total_tiles);
+                warm_tiles = m_prev_tiles_per_frame > 0u ? std::min(warm_tiles, est_tiles) : est_tiles;
+            }
+            m_tiles_per_frame = std::clamp(warm_tiles, 4u, full_total_tiles);
             m_gpu_dispatch_full_res_ms.clear();
             m_gpu_ms_per_tile = 0.0f;
             m_gpu_timer_tiles[write_query_idx] = 0;
@@ -2947,10 +2963,11 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
                 m_tiles_per_frame = ideal_tiles <= m_tiles_per_frame
                     ? ideal_tiles
                     : std::clamp(uint32_t(std::ceil(0.7f * float(m_tiles_per_frame) + 0.3f * float(ideal_tiles))), 1u, max_tile_samples);
+                m_prev_tiles_per_frame = m_tiles_per_frame;
             }
 
             uint32_t sample_count = 1u;
-            if (m_tile_cursor == 0u && m_gpu_samples > 1u && m_tiles_per_frame >= total_tiles) {
+            if (m_tile_cursor == 0u && m_gpu_ms_per_tile > 0.0f && m_gpu_samples > 1u && m_tiles_per_frame >= total_tiles) {
                 const uint32_t remaining = target_max_samples - m_gpu_samples;
                 sample_count = std::clamp(m_tiles_per_frame / total_tiles, 1u, std::min(remaining, MAX_SAMPLES_PER_FRAME));
                 const uint32_t adaptive_start = quality.cfg_max_samples / 8u + 1u;
@@ -3033,7 +3050,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     if (m_gpu_samples < target_max_samples) {
         m_canvas.schedule_extra_frame(1);
     } else if (recent_change) {
-        m_canvas.schedule_extra_frame(60);
+        m_canvas.schedule_extra_frame(int(std::clamp<int64_t>(INTERACTIVE_HYSTERESIS_MS - since_change_ms + 2, 10, 40)));
     }
 
     render_composite(draw_under);

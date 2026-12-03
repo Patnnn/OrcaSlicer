@@ -203,6 +203,7 @@ private:
     TimeMean m_gpu_dispatch_interactive_ms;
     uint32_t m_tile_cursor{ 0 };
     uint32_t m_tiles_per_frame{ 6 };
+    uint32_t m_prev_tiles_per_frame{ 0 };
     // Starts at the lowest scale of the presets: nothing has been timed yet for the first dispatch, which
     // could otherwise stall a weak GPU.
     float    m_dynamic_orbit_scale{ 0.15f };
