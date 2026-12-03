@@ -74,7 +74,6 @@ layout(std430, binding = 6) readonly buffer MaterialBuffer { vec4 materials[]; }
 // more in Prepare on an RTX 4090.
 const int STACK_THREADS = int(gl_WorkGroupSize.x * gl_WorkGroupSize.y);
 shared uint s_blas_stack[32 * STACK_THREADS];
-shared float s_blas_dist[32 * STACK_THREADS];
 shared uint s_tlas_stack[16 * STACK_THREADS];
 // Per triangle: xyz the octahedron encoded normals at its vertices, w 1 when they apply.
 layout(std430, binding = 5) readonly buffer NormalBuffer { uvec4 vertex_normals[]; };
@@ -1090,17 +1089,12 @@ bool traverse_blas(int mode, uint root, bool is_print_inst, bool beads, uint ins
             float d_b = node_entry(node_b, z_cull, local_inv_dir, origin_inv, t_near, t_far);
             if (d_a >= 0.0 && d_b >= 0.0) {
                 uint far_index = left + 1u;
-                float far_dist = d_b;
                 if (d_b < d_a) {
                     node_a = node_b;
                     far_index = left;
-                    far_dist = d_a;
                 }
-                if (stack_size < 32) {
-                    int slot = (stack_size++) * STACK_THREADS + int(gl_LocalInvocationIndex);
-                    s_blas_stack[slot] = far_index;
-                    s_blas_dist[slot] = far_dist;
-                }
+                if (stack_size < 32)
+                    s_blas_stack[(stack_size++) * STACK_THREADS + int(gl_LocalInvocationIndex)] = far_index;
                 node = node_a;
                 continue;
             }
@@ -1126,20 +1120,9 @@ bool traverse_blas(int mode, uint root, bool is_print_inst, bool beads, uint ins
             }
         }
 
-        float t_far_now = min(clip_far, (hit.distance + g_hit_slack) * loc_scale + tie_reach);
-        uint pop_index = 0u;
-        bool popped = false;
-        while (stack_size > 0) {
-            int slot = (--stack_size) * STACK_THREADS + int(gl_LocalInvocationIndex);
-            if (s_blas_dist[slot] <= t_far_now) {
-                pop_index = s_blas_stack[slot];
-                popped = true;
-                break;
-            }
-        }
-        if (!popped)
+        if (stack_size == 0)
             break;
-        node = nodes[pop_index];
+        node = nodes[s_blas_stack[(--stack_size) * STACK_THREADS + int(gl_LocalInvocationIndex)]];
     }
     return false;
 }
