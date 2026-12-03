@@ -1950,7 +1950,7 @@ void PathTraceRenderer::render_composite(const std::function<void()>& draw_under
     glsafe(::glEnable(GL_DEPTH_TEST));
 }
 
-void PathTraceRenderer::resolve_image(GLShaderProgram& shader, bool interactive, uint32_t width, uint32_t height, uint32_t samples)
+void PathTraceRenderer::resolve_image(GLShaderProgram& shader, bool interactive, uint32_t width, uint32_t height, uint32_t samples, int input_set)
 {
     SharedImagePool* pool = find_shared_pool(m_shared_pool_key);
     if (pool == nullptr)
@@ -1964,11 +1964,13 @@ void PathTraceRenderer::resolve_image(GLShaderProgram& shader, bool interactive,
     const bool use_variance = !interactive && samples >= 2;
     const float sqrt_samples = std::sqrt(float(std::max(1u, samples)));
     const float strength = interactive ? 1.0f : std::min(1.0f, 4.0f / sqrt_samples);
-    // Steps 1, 2 and 4: a step of 8 leaves blocks around sharp highlights.
-    const int passes = 3;
+    // Interactive orbit frames run 2 a-trous passes (steps 1, 2); progressive/final run 3 (steps 1, 2, 4).
+    const int passes = interactive ? 2 : 3;
 
-    const std::array<unsigned int, 4> inputs = { pool->accumulation_image, pool->trans_accumulation_image,
-                                                 pool->aux_normal_depth_image, pool->aux_albedo_image };
+    const std::array<unsigned int, 4> inputs = (input_set == 0)
+        ? std::array<unsigned int, 4>{ pool->accumulation_image, pool->trans_accumulation_image,
+                                      pool->aux_normal_depth_image, pool->aux_albedo_image }
+        : pool->history_images;
     for (size_t i = 0; i < inputs.size(); ++i) {
         glsafe(::glActiveTexture(GL_TEXTURE0 + GLenum(i)));
         glsafe(::glBindTexture(GL_TEXTURE_2D, inputs[i]));
@@ -2902,6 +2904,9 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     bool resolve_interactive = false;
     bool resolve_full = false;
     bool interactive_history = false;
+    int interactive_resolve_set = 0;
+    bool close_interactive_timer = false;
+    int interactive_timer_idx = 0;
     if (m_gpu_samples < target_max_samples) {
         if (!acquire_shared_images(full_width, full_height, max_interactive_width, max_interactive_height, geom_signature))
             return false;
@@ -2920,10 +2925,25 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         else
             camera.vertical_fov_degrees = float(source_camera.get_fov());
 
-        glsafe(::glBindImageTexture(0, pool->accumulation_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F));
-        glsafe(::glBindImageTexture(1, pool->aux_normal_depth_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA16F));
-        glsafe(::glBindImageTexture(2, pool->trans_accumulation_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F));
-        glsafe(::glBindImageTexture(3, pool->aux_albedo_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8));
+        // Interactive frames ping-pong between Set 0 (primary images) and Set 1 (history_images) to
+        // eliminate glCopyImageSubData. Progressive passes always write Set 0.
+        const int history_read_set = m_history.valid ? m_history.read_set : 1;
+        const int interactive_write_set = 1 - history_read_set;
+        const int compute_write_set = interactive_pass ? interactive_write_set : 0;
+        if (!interactive_pass && m_history.read_set == 0)
+            m_history.valid = false;
+
+        if (compute_write_set == 0) {
+            glsafe(::glBindImageTexture(0, pool->accumulation_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F));
+            glsafe(::glBindImageTexture(1, pool->aux_normal_depth_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA16F));
+            glsafe(::glBindImageTexture(2, pool->trans_accumulation_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F));
+            glsafe(::glBindImageTexture(3, pool->aux_albedo_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8));
+        } else {
+            glsafe(::glBindImageTexture(0, pool->history_images[0], 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F));
+            glsafe(::glBindImageTexture(1, pool->history_images[2], 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA16F));
+            glsafe(::glBindImageTexture(2, pool->history_images[1], 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F));
+            glsafe(::glBindImageTexture(3, pool->history_images[3], 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8));
+        }
         glsafe(::glBindImageTexture(4, pool->moment_image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RG32F));
 
         glsafe(::glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_gpu_node_buffer));
@@ -3034,9 +3054,13 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             compute_shader->set_uniform("history_bed_tex", 1);
             compute_shader->set_uniform("history_normal_depth_tex", 2);
             compute_shader->set_uniform("history_albedo_tex", 3);
-            for (size_t i = 0; i < pool->history_images.size(); ++i) {
+            const std::array<unsigned int, 4> history_tex = (history_read_set == 0)
+                ? std::array<unsigned int, 4>{ pool->accumulation_image, pool->trans_accumulation_image,
+                                              pool->aux_normal_depth_image, pool->aux_albedo_image }
+                : pool->history_images;
+            for (size_t i = 0; i < history_tex.size(); ++i) {
                 glsafe(::glActiveTexture(GL_TEXTURE0 + GLenum(i)));
-                glsafe(::glBindTexture(GL_TEXTURE_2D, pool->history_images[i]));
+                glsafe(::glBindTexture(GL_TEXTURE_2D, history_tex[i]));
             }
             glsafe(::glActiveTexture(GL_TEXTURE0));
 
@@ -3074,20 +3098,15 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             m_gpu_timer_short_tail[write_query_idx] = false;
             m_gpu_interactive_size = {render_width, render_height};
             resolve_interactive = true;
+            interactive_resolve_set = interactive_write_set;
 
             for (int i = int(pool->history_images.size()) - 1; i >= 0; --i) {
                 glsafe(::glActiveTexture(GL_TEXTURE0 + GLenum(i)));
                 glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
             }
-            // This frame becomes the history of the next one.
-            glsafe(::glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT));
-            const std::array<unsigned int, 4> history_sources = { pool->accumulation_image, pool->trans_accumulation_image,
-                                                                   pool->aux_normal_depth_image, pool->aux_albedo_image };
-            for (size_t i = 0; i < history_sources.size(); ++i)
-                glsafe(::glCopyImageSubData(history_sources[i], GL_TEXTURE_2D, 0, 0, 0, 0,
-                                            pool->history_images[i], GL_TEXTURE_2D, 0, 0, 0, 0,
-                                            GLsizei(render_width), GLsizei(render_height), 1));
+            // The ping-pong destination just written becomes the history for the next interactive frame.
             m_history.valid = true;
+            m_history.read_set = interactive_write_set;
             m_history.scene_signature = history_signature;
             m_history.size = {render_width, render_height};
             m_history.camera = camera;
@@ -3190,18 +3209,29 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         glsafe(::glBindImageTexture(4, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RG32F));
         // The end timestamp goes after the images are unbound: right after the dispatches the
         // driver may write it before they have run, which made a 100 ms frame read as 6 ms.
-        glsafe(::glQueryCounter(m_gpu_timer_queries[2 * write_query_idx + 1], GL_TIMESTAMP));
-        m_gpu_timer_query_in_flight[write_query_idx] = true;
-        m_gpu_timer_query_idx = (write_query_idx + 1) % GPU_TIMER_SLOTS;
+        // Interactive frames close the timer after resolve_image so m_dynamic_orbit_scale budgets total GPU time.
+        if (interactive_pass) {
+            close_interactive_timer = true;
+            interactive_timer_idx = write_query_idx;
+        } else {
+            glsafe(::glQueryCounter(m_gpu_timer_queries[2 * write_query_idx + 1], GL_TIMESTAMP));
+            m_gpu_timer_query_in_flight[write_query_idx] = true;
+            m_gpu_timer_query_idx = (write_query_idx + 1) % GPU_TIMER_SLOTS;
+        }
     }
 
     m_canvas.m_frame_profiler.mark("pt trace");
-    if (resolve_interactive)
+    if (resolve_interactive) {
         // Blended with its history, an interactive frame holds a few samples per pixel.
-        resolve_image(*denoise_shader, true, interactive_width, interactive_height, interactive_history ? 4u : 1u);
-    else if (resolve_full) {
+        resolve_image(*denoise_shader, true, interactive_width, interactive_height, interactive_history ? 4u : 1u, interactive_resolve_set);
+        if (close_interactive_timer) {
+            glsafe(::glQueryCounter(m_gpu_timer_queries[2 * interactive_timer_idx + 1], GL_TIMESTAMP));
+            m_gpu_timer_query_in_flight[interactive_timer_idx] = true;
+            m_gpu_timer_query_idx = (interactive_timer_idx + 1) % GPU_TIMER_SLOTS;
+        }
+    } else if (resolve_full) {
         m_gpu_display_size = {progressive_extent(full_width, m_progressive_scale), progressive_extent(full_height, m_progressive_scale)};
-        resolve_image(*denoise_shader, false, m_gpu_display_size[0], m_gpu_display_size[1], m_gpu_samples - 1u);
+        resolve_image(*denoise_shader, false, m_gpu_display_size[0], m_gpu_display_size[1], m_gpu_samples - 1u, 0);
     }
     m_canvas.m_frame_profiler.mark("pt denoise");
 

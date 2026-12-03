@@ -137,6 +137,7 @@ private:
     bool m_progressive_scale_chosen{false};
     struct History {
         bool valid{false};
+        int read_set{1}; // 0: primary accumulation/aux images, 1: pool->history_images
         size_t scene_signature{0};
         std::array<unsigned int, 2> size{0, 0};
         PathTraceCamera camera;
@@ -298,7 +299,7 @@ private:
     bool choose_progressive_scale(uint32_t full_width, uint32_t full_height, float target_sample_ms);
     // Resolves the accumulation of the last pass into the interactive or the full resolution display
     // images, through the denoiser.
-    void resolve_image(GLShaderProgram& shader, bool interactive, uint32_t width, uint32_t height, uint32_t samples);
+    void resolve_image(GLShaderProgram& shader, bool interactive, uint32_t width, uint32_t height, uint32_t samples, int input_set = 0);
     // The path tracing program that walks the layers of opaque filaments, built when first needed;
     // nullptr if it failed to build.
     GLShaderProgram* filament_layers_shader();
