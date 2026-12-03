@@ -148,6 +148,7 @@ public:
 
     size_t get_layers_count() const { return m_layers.count(); }
     float get_layer_z(size_t layer_id) const { return m_layers.get_layer_z(layer_id); }
+    Interval get_layer_vertex_range(size_t layer_id) const { return m_layers.get_layer_vertex_range(layer_id); }
     std::vector<float> get_layers_zs() const { return m_layers.get_zs(); }
 
     size_t get_layer_id_at(float z) const { return m_layers.get_layer_id_at(z); }

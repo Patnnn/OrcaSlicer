@@ -334,6 +334,11 @@ float Viewer::get_layer_z(size_t layer_id) const
     return m_impl->get_layer_z(layer_id);
 }
 
+Interval Viewer::get_layer_vertex_range(size_t layer_id) const
+{
+    return m_impl->get_layer_vertex_range(layer_id);
+}
+
 std::vector<float> Viewer::get_layers_zs() const
 {
     return m_impl->get_layers_zs();

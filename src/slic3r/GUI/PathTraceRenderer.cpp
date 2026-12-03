@@ -837,9 +837,9 @@ void PathTraceRenderer::release_gl_resources()
     m_gpu_display_size = {0, 0};
     if (m_gpu_timer_queries[0] != 0) {
         glsafe(::glDeleteQueries(GLsizei(m_gpu_timer_queries.size()), m_gpu_timer_queries.data()));
-        m_gpu_timer_queries = {0, 0, 0, 0};
-        m_gpu_timer_query_in_flight[0] = false;
-        m_gpu_timer_query_in_flight[1] = false;
+        m_gpu_timer_queries.fill(0);
+        m_gpu_timer_query_in_flight.fill(false);
+        m_gpu_timer_query_idx = 0;
     }
     if (SharedImagePool* pool = find_shared_pool(m_shared_pool_key)) {
         if (pool->owner == this)
@@ -857,6 +857,9 @@ void PathTraceRenderer::forget_uploads()
     m_transform_signature = 0;
     m_requested_signature = 0;
     clear_and_shrink(m_gpu_instances);
+    m_any_instance_partly_inside = false;
+    m_any_instance_slice_error = false;
+    m_prev_tiles_per_frame = 0;
     m_history.valid = false;
     reset_accumulation();
 }
@@ -919,6 +922,7 @@ void PathTraceRenderer::free_cpu_scene()
     clear_and_shrink(m_gpu_material_indices);
     clear_and_shrink(m_volume_blas);
     clear_and_shrink(m_gpu_tri_vertex_id);
+    m_prev_tiles_per_frame = 0;
 }
 
 void PathTraceRenderer::reset_accumulation()
@@ -1222,6 +1226,8 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
     // Appends a bottom level BVH of Preview to the scene, its node and primitive indices offset to
     // their place there. Toolpaths and seam markers have no vertex normals.
     const auto append_blas = [&result](PathTraceGpuScene& local) {
+        if (local.nodes.size() > 1 && (result.gpu_scene.nodes.size() & 1u) != 0u)
+            result.gpu_scene.nodes.emplace_back();
         VolumeBlas blas;
         blas.root_node = uint32_t(result.gpu_scene.nodes.size());
         blas.node_count = uint32_t(local.nodes.size());
@@ -1229,8 +1235,12 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
         blas.tri_count = uint32_t(local.triangles.size());
         blas.local_bounds_min = Vec3f(local.nodes[0].bounds_min[0], local.nodes[0].bounds_min[1], local.nodes[0].bounds_min[2]);
         blas.local_bounds_max = Vec3f(local.nodes[0].bounds_max[0], local.nodes[0].bounds_max[1], local.nodes[0].bounds_max[2]);
-        for (PathTraceGpuNode& node : local.nodes)
-            node.left_or_first += int32_t(node.is_leaf() ? blas.tri_offset : blas.root_node);
+        for (PathTraceGpuNode& node : local.nodes) {
+            if (node.is_leaf())
+                node.left_or_first += int32_t(blas.tri_offset);
+            else if (node.left_or_first >= 0)
+                node.left_or_first += int32_t(blas.root_node);
+        }
         result.gpu_scene.nodes.insert(result.gpu_scene.nodes.end(), local.nodes.begin(), local.nodes.end());
         result.gpu_scene.triangles.insert(result.gpu_scene.triangles.end(), local.triangles.begin(), local.triangles.end());
         result.gpu_scene.shadings.insert(result.gpu_scene.shadings.end(), local.shadings.begin(), local.shadings.end());
@@ -1332,6 +1342,8 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
             if (local_scene.nodes.empty() || local_scene.triangles.empty())
                 continue;
 
+            if (local_scene.nodes.size() > 1 && (result.gpu_scene.nodes.size() & 1u) != 0u)
+                result.gpu_scene.nodes.emplace_back();
             const uint32_t cur_node_offset = uint32_t(result.gpu_scene.nodes.size());
             const uint32_t cur_tri_offset = uint32_t(result.gpu_scene.triangles.size());
 
@@ -1396,6 +1408,8 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
         if (plate_scene.nodes.empty() || plate_scene.triangles.empty())
             continue;
 
+        if (plate_scene.nodes.size() > 1 && (result.gpu_scene.nodes.size() & 1u) != 0u)
+            result.gpu_scene.nodes.emplace_back();
         const uint32_t cur_node_offset = uint32_t(result.gpu_scene.nodes.size());
         const uint32_t cur_tri_offset = uint32_t(result.gpu_scene.triangles.size());
         for (auto& node : plate_scene.nodes) {
@@ -1594,6 +1608,8 @@ void PathTraceRenderer::extract_prepare_volumes(
 void PathTraceRenderer::update_instances_and_tlas(size_t transform_signature)
 {
     m_gpu_instances.clear();
+    m_any_instance_partly_inside = false;
+    m_any_instance_slice_error = false;
     // The flags are those of the object views (pathtrace.comp, slope_active).
     const auto add_instance = [this](const VolumeBlas& blas, const Transform3d& world_trafo, uint32_t flags) {
         PathTraceGpuInstance inst;
@@ -1654,10 +1670,13 @@ void PathTraceRenderer::update_instances_and_tlas(size_t transform_signature)
         if (v == nullptr || !v->is_active || !draws_volume(*v))
             continue;
         const auto it = part_blases.find(pathtrace_part_key(*v));
-        if (it != part_blases.end())
+        if (it != part_blases.end()) {
+            m_any_instance_partly_inside = m_any_instance_partly_inside || v->partly_inside;
+            m_any_instance_slice_error = m_any_instance_slice_error || v->slice_error;
             add_instance(*it->second, v->world_matrix(), (v->partly_inside ? INSTANCE_PARTLY_INSIDE : 0u) |
                                                          (v->is_wipe_tower ? INSTANCE_WIPE_TOWER : 0u) |
                                                          (v->slice_error ? INSTANCE_SLICE_ERROR : 0u));
+        }
     }
 
     if (m_gpu_instance_buffer == 0)
@@ -1748,13 +1767,13 @@ void PathTraceRenderer::update_instances_and_tlas(size_t transform_signature)
 
     std::vector<PathTraceGpuNode> tlas_gpu_nodes;
     if (!tlas_build_nodes.empty()) {
-        tlas_gpu_nodes.resize(2 * tlas_build_nodes.size() + 2);
+        tlas_gpu_nodes.resize(tlas_build_nodes.size() > 1 ? tlas_build_nodes.size() + 1 : 1);
         std::vector<int> new_indices(tlas_build_nodes.size(), -1);
         std::vector<int> queue;
         queue.reserve(tlas_build_nodes.size());
         queue.push_back(0);
         new_indices[0] = 0;
-        size_t next_child_idx = 1;
+        size_t next_child_idx = tlas_build_nodes.size() > 1 ? 2 : 1;
         size_t head = 0;
 
         while (head < queue.size()) {
@@ -1789,7 +1808,7 @@ void PathTraceRenderer::update_instances_and_tlas(size_t transform_signature)
                 }
             }
         }
-        tlas_gpu_nodes.resize(next_child_idx > 1 ? next_child_idx : 1);
+        tlas_gpu_nodes.resize(next_child_idx);
     }
 
     if (m_gpu_tlas_buffer == 0)
@@ -2207,27 +2226,26 @@ bool PathTraceRenderer::acquire_shared_images(uint32_t full_width, uint32_t full
     return true;
 }
 
-void PathTraceRenderer::read_back_gpu_times(int write_query_idx, int read_query_idx, uint32_t full_width, float min_orbit_scale, float max_orbit_scale, float tile_budget_ms)
+void PathTraceRenderer::read_back_gpu_times(int write_query_idx, uint32_t full_width, float min_orbit_scale, float max_orbit_scale, float tile_budget_ms)
 {
-    // Read back the GPU time of earlier dispatches. The slot about to be reused was written
-    // two frames ago: still unread, it means the GPU runs that far behind, and its time is
-    // waited for rather than dropped. Dropped, it left the scheduler on a stale reading, and
-    // the scheduler kept adding tiles while frames grew past 100 ms.
-    for (const int slot : { write_query_idx, read_query_idx }) {
-        if (!m_gpu_timer_query_in_flight[slot])
+    // Read back the GPU time of earlier dispatches without blocking on frames still in flight.
+    // Only the slot about to be reused (write_query_idx) waits if still unread 4 frames later.
+    for (int offset = 0; offset < GPU_TIMER_SLOTS; ++offset) {
+        const int slot = (write_query_idx + offset) % GPU_TIMER_SLOTS;
+        if (!m_gpu_timer_query_in_flight[size_t(slot)])
             continue;
         GLint available = 1;
-        if (slot == read_query_idx)
-            glsafe(::glGetQueryObjectiv(m_gpu_timer_queries[2 * slot + 1], GL_QUERY_RESULT_AVAILABLE, &available));
+        if (offset > 0)
+            glsafe(::glGetQueryObjectiv(m_gpu_timer_queries[size_t(2 * slot + 1)], GL_QUERY_RESULT_AVAILABLE, &available));
         if (!available)
             continue;
         GLuint64 begin_ns = 0;
         GLuint64 end_ns = 0;
-        glsafe(::glGetQueryObjectui64v(m_gpu_timer_queries[2 * slot], GL_QUERY_RESULT, &begin_ns));
-        glsafe(::glGetQueryObjectui64v(m_gpu_timer_queries[2 * slot + 1], GL_QUERY_RESULT, &end_ns));
+        glsafe(::glGetQueryObjectui64v(m_gpu_timer_queries[size_t(2 * slot)], GL_QUERY_RESULT, &begin_ns));
+        glsafe(::glGetQueryObjectui64v(m_gpu_timer_queries[size_t(2 * slot + 1)], GL_QUERY_RESULT, &end_ns));
         const float elapsed_ms = float(double(end_ns > begin_ns ? end_ns - begin_ns : 0) * 1e-6);
         m_gpu_dispatch_time_ms = elapsed_ms;
-        if (m_gpu_timer_is_interactive[slot]) {
+        if (m_gpu_timer_is_interactive[size_t(slot)]) {
             const bool first_measurement = m_gpu_dispatch_interactive_ms.empty();
             m_gpu_dispatch_interactive_ms.add(elapsed_ms);
             // The cost of an interactive frame follows its pixel count, so the scale that meets
@@ -2235,7 +2253,7 @@ void PathTraceRenderer::read_back_gpu_times(int write_query_idx, int read_query_
             // skipping sub-0.2 ms frames (otherwise fast GPUs freeze at the initial floor); jump
             // most of the way on the first timed frame, then damp upward steps gradually.
             if (elapsed_ms > 0.0f && full_width > 0) {
-                const float measured_scale = float(m_gpu_timer_res[slot][0]) / float(full_width);
+                const float measured_scale = float(m_gpu_timer_res[size_t(slot)][0]) / float(full_width);
                 const float ideal_scale = measured_scale * std::sqrt(8.0f / std::max(elapsed_ms, 0.2f));
                 const float next_scale = ideal_scale < m_dynamic_orbit_scale
                     ? ideal_scale
@@ -2248,11 +2266,11 @@ void PathTraceRenderer::read_back_gpu_times(int write_query_idx, int read_query_
             m_gpu_dispatch_full_res_ms.add(elapsed_ms);
             // Short end-of-sample tails fill too few multiprocessors to extrapolate per-tile cost,
             // unless they still exceeded the frame budget on their own.
-            const bool skip_short = m_gpu_timer_short_tail[slot] && elapsed_ms < tile_budget_ms;
-            if (m_gpu_timer_tiles[slot] > 0 && !skip_short)
-                m_gpu_ms_per_tile = elapsed_ms / float(m_gpu_timer_tiles[slot]);
+            const bool skip_short = m_gpu_timer_short_tail[size_t(slot)] && elapsed_ms < tile_budget_ms;
+            if (m_gpu_timer_tiles[size_t(slot)] > 0 && !skip_short)
+                m_gpu_ms_per_tile = elapsed_ms / float(m_gpu_timer_tiles[size_t(slot)]);
         }
-        m_gpu_timer_query_in_flight[slot] = false;
+        m_gpu_timer_query_in_flight[size_t(slot)] = false;
     }
 }
 
@@ -2575,22 +2593,13 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     int grey_below_move = 0;
     if (m_canvas.m_canvas_type == GLCanvas3D::ECanvasType::CanvasPreview) {
         layer_shading = m_canvas.m_gcode_viewer.get_layer_shading();
-        if (m_layer_moves_signature != geom_signature) {
-            GCodeViewer& viewer = m_canvas.m_gcode_viewer;
-            m_layer_moves.assign(viewer.get_layers_count(), { UINT32_MAX, 0 });
-            for (size_t i = 0; i < viewer.get_vertices_count(); ++i) {
-                const uint32_t layer = viewer.get_gcode_vertex_at(i).layer_id;
-                if (layer < m_layer_moves.size()) {
-                    m_layer_moves[layer][0] = std::min(m_layer_moves[layer][0], uint32_t(i));
-                    m_layer_moves[layer][1] = std::max(m_layer_moves[layer][1], uint32_t(i));
-                }
-            }
-            m_layer_moves_signature = geom_signature;
-        }
-        const auto moves_of = [this](int layer) {
-            if (layer < 0 || size_t(layer) >= m_layer_moves.size() || m_layer_moves[size_t(layer)][0] == UINT32_MAX)
+        const libvgcode::Viewer& raw_viewer = m_canvas.m_gcode_viewer.get_viewer();
+        const size_t layers_count = raw_viewer.get_layers_count();
+        const auto moves_of = [&raw_viewer, layers_count](int layer) {
+            if (layer < 0 || size_t(layer) >= layers_count)
                 return std::array<int, 2>{ 1, 0 };
-            return std::array<int, 2>{ int(m_layer_moves[size_t(layer)][0]), int(m_layer_moves[size_t(layer)][1]) };
+            const libvgcode::Interval r = raw_viewer.get_layer_vertex_range(size_t(layer));
+            return std::array<int, 2>{ int(r[0]), int(r[1]) };
         };
         const std::array<int, 2> lit_0 = moves_of(layer_shading.lit_layers[0]);
         const std::array<int, 2> lit_1 = moves_of(layer_shading.lit_layers[1]);
@@ -2649,7 +2658,9 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         if (m_progressive_scale_chosen)
             m_progressive_scale = quality.resolution_scale;
     }
-    const bool recent_change = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - m_last_change_time).count() < 150;
+    constexpr int64_t INTERACTIVE_HYSTERESIS_MS = 80;
+    const int64_t since_change_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - m_last_change_time).count();
+    const bool recent_change = since_change_ms < INTERACTIVE_HYSTERESIS_MS;
     const bool interactive = m_canvas.m_camera_movement || m_canvas.m_mouse.dragging || m_canvas.m_gizmos.is_dragging() || recent_change;
 
     m_max_samples = quality.cfg_max_samples;
@@ -2767,13 +2778,12 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
 
         if (m_gpu_timer_queries[0] == 0) {
             glsafe(::glGenQueries(GLsizei(m_gpu_timer_queries.size()), m_gpu_timer_queries.data()));
-            m_gpu_timer_query_in_flight[0] = false;
-            m_gpu_timer_query_in_flight[1] = false;
+            m_gpu_timer_query_in_flight.fill(false);
+            m_gpu_timer_query_idx = 0;
         }
 
-        const int read_query_idx = 1 - m_gpu_timer_query_idx;
         const int write_query_idx = m_gpu_timer_query_idx;
-        read_back_gpu_times(write_query_idx, read_query_idx, full_width, quality.min_orbit_scale, quality.max_orbit_scale, quality.tile_budget_ms);
+        read_back_gpu_times(write_query_idx, full_width, quality.min_orbit_scale, quality.max_orbit_scale, quality.tile_budget_ms);
         const auto [updated_w, updated_h] = quantize_orbit_extent(m_dynamic_orbit_scale, full_width, full_height);
         interactive_width = updated_w;
         interactive_height = updated_h;
@@ -2822,6 +2832,12 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         compute_shader->set_uniform("grey_below_move", grey_below_move);
         compute_shader->set_uniform("layer_dim", layer_shading.dim_brightness);
         compute_shader->set_uniform("kept_vertex", layer_shading.kept_vertex);
+        const bool any_object_tint = object_views &&
+            (slope_active ||
+             m_any_instance_slice_error ||
+             (m_any_instance_partly_inside && print_volume.type >= 0) ||
+             printable_heights[0] >= 1.0f);
+        compute_shader->set_uniform("any_object_tint", any_object_tint);
         compute_shader->set_uniform("slope_active", slope_active);
         compute_shader->set_uniform("slope_normal_z", slope_normal_z);
         compute_shader->set_uniform("slope_up", slope_up);
@@ -2881,7 +2897,19 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
             m_gpu_samples = 1;
             m_tile_cursor = 0;
             m_last_resolved_samples = 0;
-            m_tiles_per_frame = 4u;
+            const uint32_t full_tiles_x = (full_width + PT_TILE_SIZE - 1u) / PT_TILE_SIZE;
+            const uint32_t full_tiles_y = (full_height + PT_TILE_SIZE - 1u) / PT_TILE_SIZE;
+            const uint32_t full_total_tiles = std::max(1u, full_tiles_x * full_tiles_y);
+            uint32_t warm_tiles = m_prev_tiles_per_frame > 0u ? std::max(4u, m_prev_tiles_per_frame / 2u) : 4u;
+            if (!m_gpu_dispatch_interactive_ms.empty() && interactive_width > 0u && interactive_height > 0u) {
+                const float est_full_ms = std::max(0.1f, m_gpu_dispatch_interactive_ms.value()) *
+                    (float(full_width) * float(full_height) / (float(interactive_width) * float(interactive_height)));
+                const uint32_t est_tiles = std::clamp(
+                    uint32_t(std::floor(0.5f * float(full_total_tiles) * quality.tile_budget_ms / est_full_ms)),
+                    4u, full_total_tiles);
+                warm_tiles = m_prev_tiles_per_frame > 0u ? std::min(warm_tiles, est_tiles) : est_tiles;
+            }
+            m_tiles_per_frame = std::clamp(warm_tiles, 4u, full_total_tiles);
             m_gpu_dispatch_full_res_ms.clear();
             m_gpu_ms_per_tile = 0.0f;
             m_gpu_timer_tiles[write_query_idx] = 0;
@@ -2935,10 +2963,11 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
                 m_tiles_per_frame = ideal_tiles <= m_tiles_per_frame
                     ? ideal_tiles
                     : std::clamp(uint32_t(std::ceil(0.7f * float(m_tiles_per_frame) + 0.3f * float(ideal_tiles))), 1u, max_tile_samples);
+                m_prev_tiles_per_frame = m_tiles_per_frame;
             }
 
             uint32_t sample_count = 1u;
-            if (m_tile_cursor == 0u && m_gpu_samples > 1u && m_tiles_per_frame >= total_tiles) {
+            if (m_tile_cursor == 0u && m_gpu_ms_per_tile > 0.0f && m_gpu_samples > 1u && m_tiles_per_frame >= total_tiles) {
                 const uint32_t remaining = target_max_samples - m_gpu_samples;
                 sample_count = std::clamp(m_tiles_per_frame / total_tiles, 1u, std::min(remaining, MAX_SAMPLES_PER_FRAME));
                 const uint32_t adaptive_start = quality.cfg_max_samples / 8u + 1u;
@@ -3005,7 +3034,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         // driver may write it before they have run, which made a 100 ms frame read as 6 ms.
         glsafe(::glQueryCounter(m_gpu_timer_queries[2 * write_query_idx + 1], GL_TIMESTAMP));
         m_gpu_timer_query_in_flight[write_query_idx] = true;
-        m_gpu_timer_query_idx = read_query_idx;
+        m_gpu_timer_query_idx = (write_query_idx + 1) % GPU_TIMER_SLOTS;
     }
 
     m_canvas.m_frame_profiler.mark("pt trace");
@@ -3021,7 +3050,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     if (m_gpu_samples < target_max_samples) {
         m_canvas.schedule_extra_frame(1);
     } else if (recent_change) {
-        m_canvas.schedule_extra_frame(60);
+        m_canvas.schedule_extra_frame(int(std::clamp<int64_t>(INTERACTIVE_HYSTERESIS_MS - since_change_ms + 2, 10, 40)));
     }
 
     render_composite(draw_under);

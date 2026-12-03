@@ -94,19 +94,22 @@ public:
     // Primitive entries sorted in leaf order; PrimInfo::index maps each slot back to the source array.
     const std::vector<PrimInfo>& prims() const { return m_prims; }
 
-    // Nodes flattened breadth first so that the children of each inner node remain contiguous.
+    // Nodes flattened breadth first so that the children of each inner node remain contiguous and even-aligned.
     std::vector<PathTraceGpuNode> pack_nodes() const
     {
         if (m_nodes.empty())
             return {};
-        std::vector<PathTraceGpuNode> packed(m_nodes.size());
+        if (m_nodes[0].is_leaf())
+            return {m_nodes[0]};
+        std::vector<PathTraceGpuNode> packed(m_nodes.size() + 1);
         std::vector<int> new_indices(m_nodes.size(), -1);
         std::vector<int> queue;
         queue.reserve(m_nodes.size());
 
         new_indices[0] = 0;
         queue.push_back(0);
-        size_t next_child_idx = 1;
+        // Slot 1 stays zero-initialized alignment padding so every child pair lands on an even index.
+        size_t next_child_idx = 2;
         size_t head = 0;
 
         while (head < queue.size()) {
@@ -136,7 +139,7 @@ public:
             }
         }
 
-        packed.resize(next_child_idx > 1 ? next_child_idx : 1);
+        packed.resize(next_child_idx);
         return packed;
     }
 
@@ -589,10 +592,12 @@ void append_path_trace_triangles(std::vector<PathTraceTriangle>& triangles,
     // Face normals scaled by twice the face area, which weighs the average, and the faces around each
     // vertex in compressed rows.
     std::vector<Vec3f> face_normals(indices.size());
+    std::vector<float> face_lengths(indices.size());
     parallel_fill([&](size_t f) {
         const Vec3i32& face = indices[f];
         face_normals[f] = (vertices[size_t(face.y())] - vertices[size_t(face.x())])
                               .cross(vertices[size_t(face.z())] - vertices[size_t(face.x())]);
+        face_lengths[f] = face_normals[f].norm();
     });
 
     std::vector<uint32_t> row_start(vertices.size() + 1, 0);
@@ -614,14 +619,15 @@ void append_path_trace_triangles(std::vector<PathTraceTriangle>& triangles,
         triangle.b = vertices[size_t(face.y())];
         triangle.c = vertices[size_t(face.z())];
         triangle.albedo = clamped_albedo;
-        const float face_len = face_normals[f].norm();
+        const float face_len = face_lengths[f];
         const Vec3f face_unit = face_len > 0.0f ? Vec3f(face_normals[f] / face_len) : Vec3f::UnitZ();
         for (int k = 0; k < 3; ++k) {
             Vec3f sum = Vec3f::Zero();
             const size_t v = size_t(face[k]);
             for (uint32_t r = row_start[v]; r < row_start[v + 1]; ++r) {
-                const Vec3f& other = face_normals[vertex_faces[r]];
-                const float other_len = other.norm();
+                const uint32_t nf = vertex_faces[r];
+                const Vec3f& other = face_normals[nf];
+                const float other_len = face_lengths[nf];
                 if (other_len > 0.0f && face_unit.dot(other) >= SMOOTHING_CREASE_COS * other_len)
                     sum += other;
             }
