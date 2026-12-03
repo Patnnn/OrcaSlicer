@@ -51,6 +51,15 @@ const float NORMAL_POWER_FEW = 16.0;
 const float NORMAL_POWER = 32.0;
 const float NORMAL_STOP_SAMPLES = 16.0;
 
+// 12x12 tile cache (8x8 work group + 2-pixel halo) for pass 0 (step_size == 1), so each
+// texel's resolve, demodulation, variance, normal/depth and albedo are fetched once per work group.
+shared vec4 s_color[144];
+shared vec4 s_bed_var[144];
+shared vec4 s_nd[144];
+shared vec4 s_alb[144];
+shared float s_raw_var[144];
+shared float s_samples[144];
+
 float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
 bool is_opaque_class(float c) { return abs(c - CLASS_OPAQUE) < 0.17; }
@@ -137,14 +146,55 @@ vec3 apply_tone(vec3 color)
 void main()
 {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    bool use_tile = first_pass && step_size == 1;
+    if (use_tile) {
+        ivec2 tile_origin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
+        for (int idx = int(gl_LocalInvocationIndex); idx < 144; idx += 64) {
+            ivec2 q = tile_origin + ivec2(idx % 12, idx / 12);
+            if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, image_size))) {
+                vec4 acc = texelFetch(accumulation_tex, q, 0);
+                vec4 bed_acc = texelFetch(bed_accumulation_tex, q, 0);
+                vec4 alb = texelFetch(albedo_tex, q, 0);
+                vec4 nd = texelFetch(normal_depth_tex, q, 0);
+                vec3 bed_q;
+                vec4 c = resolve_acc(acc, bed_acc, bed_q);
+                vec3 demod = demodulation(alb);
+                float scale = luminance(demod);
+                float raw_var = use_variance ? variance_from_sums(acc, bed_acc.a, texelFetch(moment_tex, q, 0).r) : 0.0;
+                float scaled_var = raw_var / (scale * scale);
+                s_color[idx] = vec4(c.rgb / demod, c.a);
+                s_bed_var[idx] = vec4(bed_q, scaled_var);
+                s_nd[idx] = nd;
+                s_alb[idx] = alb;
+                s_raw_var[idx] = raw_var;
+                s_samples[idx] = bed_acc.a;
+            }
+        }
+        barrier();
+    }
     if (any(greaterThanEqual(p, image_size)))
         return;
 
-    vec4 nd_p = texelFetch(normal_depth_tex, p, 0);
-    vec4 alb_p = texelFetch(albedo_tex, p, 0);
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int cidx = (ly + 2) * 12 + (lx + 2);
+    vec4 nd_p;
+    vec4 alb_p;
     vec3 bed_p;
     float variance_p;
-    vec4 color_p = load_color(p, alb_p, bed_p, variance_p);
+    vec4 color_p;
+    if (use_tile) {
+        nd_p = s_nd[cidx];
+        alb_p = s_alb[cidx];
+        vec4 bv = s_bed_var[cidx];
+        bed_p = bv.rgb;
+        variance_p = bv.a;
+        color_p = s_color[cidx];
+    } else {
+        nd_p = texelFetch(normal_depth_tex, p, 0);
+        alb_p = texelFetch(albedo_tex, p, 0);
+        color_p = load_color(p, alb_p, bed_p, variance_p);
+    }
     // Pure background pixels (no object or bed hit in any sample) carry zero radiance, zero
     // coverage and unit bed transmittance, so the 3x3 variance and 5x5 a-trous passes leave
     // them unchanged. Partial-coverage silhouette pixels fail this test and keep full filtering.
@@ -169,7 +219,7 @@ void main()
                 ivec2 q = p + ivec2(dx, dy);
                 if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, image_size)))
                     continue;
-                sum += mean_variance(q);
+                sum += use_tile ? s_raw_var[(ly + 2 + dy) * 12 + (lx + 2 + dx)] : mean_variance(q);
                 count += 1.0;
             }
         }
@@ -193,7 +243,7 @@ void main()
         // across each: a sharp normal stop keeps a pixel from its neighbors above and below, and with few
         // samples their noise stays. Slightly softer from sample 1 onward, it avoids a sudden jump at
         // sample 2 while keeping curved highlights clean; the layers reach full sharpness at 16 samples.
-        float samples_p = texelFetch(bed_accumulation_tex, p, 0).a;
+        float samples_p = use_tile ? s_samples[cidx] : texelFetch(bed_accumulation_tex, p, 0).a;
         float normal_power = mix(NORMAL_POWER_FEW, NORMAL_POWER, clamp((samples_p - 1.0) / (NORMAL_STOP_SAMPLES - 1.0), 0.0, 1.0));
         bool is_bg = alb_p.a < 0.17;
         float n_p_len2 = dot(nd_p.xyz, nd_p.xyz);
@@ -204,13 +254,22 @@ void main()
                 ivec2 q = p + ivec2(dx, dy) * step_size;
                 if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, image_size)))
                     continue;
-                vec4 alb_q = texelFetch(albedo_tex, q, 0);
+                int sidx = (ly + 2 + dy) * 12 + (lx + 2 + dx);
+                vec4 alb_q = use_tile ? s_alb[sidx] : texelFetch(albedo_tex, q, 0);
                 if (abs(alb_q.a - alb_p.a) > 0.17)
                     continue;
-                vec4 nd_q = texelFetch(normal_depth_tex, q, 0);
+                vec4 nd_q = use_tile ? s_nd[sidx] : texelFetch(normal_depth_tex, q, 0);
                 vec3 bed_q;
                 float variance_q;
-                vec4 color_q = load_color(q, alb_q, bed_q, variance_q);
+                vec4 color_q;
+                if (use_tile) {
+                    vec4 bv = s_bed_var[sidx];
+                    bed_q = bv.rgb;
+                    variance_q = bv.a;
+                    color_q = s_color[sidx];
+                } else {
+                    color_q = load_color(q, alb_q, bed_q, variance_q);
+                }
 
                 float w = kernel[abs(dx)] * kernel[abs(dy)];
                 if (!is_bg && n_p_len2 > 1e-6) {
