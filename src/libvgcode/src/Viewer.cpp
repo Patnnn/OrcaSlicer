@@ -384,6 +384,16 @@ const PathVertex& Viewer::get_vertex_at(size_t id) const
     return m_impl->get_vertex_at(id);
 }
 
+std::shared_ptr<const std::vector<PathVertex>> Viewer::get_vertices_snapshot() const
+{
+    return m_impl->get_vertices_snapshot();
+}
+
+std::shared_ptr<const std::vector<ColorWithAlpha>> Viewer::get_colors_snapshot()
+{
+    return m_impl->get_colors_snapshot();
+}
+
 float Viewer::get_estimated_time() const
 {
     return m_impl->get_estimated_time();

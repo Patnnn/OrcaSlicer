@@ -17,6 +17,7 @@
 #include "libslic3r/PathTracer.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/TriangleMesh.hpp"
+#include "libvgcode/include/PathVertex.hpp"
 #include "libvgcode/include/Types.hpp"
 
 namespace Slic3r {
@@ -237,16 +238,6 @@ private:
         // Subsurface scattering family of each extruder's filament, read from the presets on the GUI thread.
         std::vector<int> extruder_sss_families;
         // Raw snapshots captured cheaply on the GUI thread and expanded asynchronously on the worker thread.
-        struct RawPreviewVertex {
-            Vec3f position{Vec3f::Zero()};
-            float width{0.0f};
-            float height{0.0f};
-            libvgcode::EGCodeExtrusionRole role{libvgcode::EGCodeExtrusionRole::None};
-            libvgcode::EMoveType type{libvgcode::EMoveType::Noop};
-            uint8_t extruder_id{0};
-            uint8_t flags{0}; // bit 0: extrusion, 1: travel, 2: option, 3: wipe, 4: role_visible
-            std::array<uint8_t, 4> rgba{0, 0, 0, 255};
-        };
         struct RawPreviewData {
             bool merge_by_color{false};
             bool any_marker{false};
@@ -255,7 +246,9 @@ private:
             std::array<bool, libvgcode::OPTION_TYPES_COUNT> marker_visible{};
             std::array<Vec4f, libvgcode::OPTION_TYPES_COUNT> marker_albedo{};
             std::array<float, libvgcode::OPTION_TYPES_COUNT> marker_scale{};
-            std::vector<RawPreviewVertex> vertices;
+            std::array<bool, libvgcode::GCODE_EXTRUSION_ROLES_COUNT> role_visible{};
+            std::shared_ptr<const std::vector<libvgcode::PathVertex>> vertices;
+            std::shared_ptr<const std::vector<libvgcode::ColorWithAlpha>> colors;
         };
         RawPreviewData raw_preview;
         struct RawMeshChunk {

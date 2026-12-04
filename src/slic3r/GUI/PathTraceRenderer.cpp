@@ -1029,15 +1029,9 @@ void PathTraceRenderer::render_fps_overlay(ImGuiWrapper& imgui) const
 
 namespace {
 
-constexpr uint8_t RAW_EXTR = 1u << 0;
-constexpr uint8_t RAW_TRAVEL = 1u << 1;
-constexpr uint8_t RAW_OPTION = 1u << 2;
-constexpr uint8_t RAW_WIPE = 1u << 3;
-constexpr uint8_t RAW_ROLE_VIS = 1u << 4;
-
-float raw_overlay_opacity(uint8_t flags)
+float overlay_opacity(const libvgcode::PathVertex& v)
 {
-    return 2.0f + ((flags & RAW_OPTION) ? 0.1f : (flags & RAW_WIPE) ? 0.05f : 0.0f);
+    return 2.0f + (v.is_option() ? 0.1f : v.is_wipe() ? 0.05f : 0.0f);
 }
 
 struct ExpandedPreview
@@ -1059,9 +1053,12 @@ template<typename RawPreviewData>
 ExpandedPreview expand_raw_preview(const RawPreviewData& raw_data, const std::vector<int>& extruder_sss_families, const std::atomic<bool>* cancel_token)
 {
     ExpandedPreview out;
-    const auto& vertices = raw_data.vertices;
+    if (!raw_data.vertices || !raw_data.colors)
+        return out;
+    const auto& vertices = *raw_data.vertices;
+    const auto& colors = *raw_data.colors;
     const size_t total_vertices = vertices.size();
-    if (total_vertices <= 1)
+    if (total_vertices <= 1 || colors.size() < total_vertices)
         return out;
 
     struct ToolpathSegment
@@ -1074,65 +1071,134 @@ ExpandedPreview expand_raw_preview(const RawPreviewData& raw_data, const std::ve
         libvgcode::EGCodeExtrusionRole role;
         uint8_t extruder_id{0};
     };
-    std::vector<ToolpathSegment> segments;
-    segments.reserve(std::min<size_t>(500000, total_vertices * 2));
-    for (size_t i = 0; i + 1 < total_vertices; ++i) {
-        if ((i & 65535u) == 0u && cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))
-            return {};
-        const auto& curr = vertices[i];
-        const auto& next = vertices[i + 1];
-        if ((curr.flags & RAW_EXTR) == 0 || (next.flags & RAW_EXTR) == 0 || next.width <= 0.0f || next.height <= 0.0f)
-            continue;
-        if ((next.flags & RAW_ROLE_VIS) == 0)
-            continue;
-        const float z_shift = 0.5f * next.height;
-        const Vec3f p0{curr.position.x(), curr.position.y(), curr.position.z() - z_shift};
-        const Vec3f p1{next.position.x(), next.position.y(), next.position.z() - z_shift};
-        const Vec3f delta = p1 - p0;
-        const float curr_len_sq = delta.squaredNorm();
-        if (curr_len_sq < 1e-8f)
-            continue;
-        const float curr_len = std::sqrt(curr_len_sq);
-        const float seg_max_len = max_segment_length(delta);
 
-        if (!segments.empty() && curr_len < seg_max_len) {
-            ToolpathSegment& prev = segments.back();
-            const auto& prev_v = vertices[prev.vertex_id];
-            if (prev_v.extruder_id == next.extruder_id &&
-                prev.role == next.role &&
-                std::abs(prev.width - next.width) < 1e-3f &&
-                std::abs(prev.height - next.height) < 1e-3f &&
-                (prev.p1 - p0).squaredNorm() < 1e-6f) {
-                const Vec3f prev_vec = prev.p1 - prev.p0;
-                const float prev_len = prev_vec.norm();
-                if (prev_len > 1e-5f && (prev_len + curr_len) <= seg_max_len) {
-                    const Vec3f prev_dir = prev_vec / prev_len;
-                    const Vec3f curr_dir = delta / curr_len;
-                    if (prev_dir.dot(curr_dir) > 0.99995f) {
-                        const Vec3f total_dir = (p1 - prev.p0).normalized();
-                        const float perp_dist_sq = ((prev.p1 - prev.p0) - (prev.p1 - prev.p0).dot(total_dir) * total_dir).squaredNorm();
-                        if (perp_dist_sq < 1e-6f &&
-                            (!raw_data.merge_by_color ||
-                             (prev_v.rgba[0] == next.rgba[0] && prev_v.rgba[1] == next.rgba[1] && prev_v.rgba[2] == next.rgba[2]))) {
-                            prev.p1 = p1;
-                            continue;
+    auto try_merge_collinear = [&](ToolpathSegment& prev,
+                                   const libvgcode::PathVertex& next,
+                                   const Vec3f& p0,
+                                   const Vec3f& p1,
+                                   const Vec3f& delta,
+                                   float curr_len,
+                                   float seg_max_len) -> bool {
+        const auto& prev_v = vertices[prev.vertex_id];
+        if (prev_v.extruder_id != next.extruder_id ||
+            prev.role != next.role ||
+            std::abs(prev.width - next.width) >= 1e-3f ||
+            std::abs(prev.height - next.height) >= 1e-3f ||
+            (prev.p1 - p0).squaredNorm() >= 1e-6f)
+            return false;
+        const Vec3f prev_vec = prev.p1 - prev.p0;
+        const float prev_len = prev_vec.norm();
+        if (prev_len <= 1e-5f || (prev_len + curr_len) > seg_max_len)
+            return false;
+        const Vec3f prev_dir = prev_vec / prev_len;
+        const Vec3f curr_dir = delta / curr_len;
+        if (prev_dir.dot(curr_dir) <= 0.99995f)
+            return false;
+        const Vec3f total_dir = (p1 - prev.p0).normalized();
+        const float perp_dist_sq = ((prev.p1 - prev.p0) - (prev.p1 - prev.p0).dot(total_dir) * total_dir).squaredNorm();
+        if (perp_dist_sq >= 1e-6f)
+            return false;
+        if (raw_data.merge_by_color) {
+            const auto& prev_rgba = colors[prev.vertex_id];
+            const auto& next_rgba = colors[&next - vertices.data()];
+            if (prev_rgba[0] != next_rgba[0] || prev_rgba[1] != next_rgba[1] || prev_rgba[2] != next_rgba[2])
+                return false;
+        }
+        prev.p1 = p1;
+        return true;
+    };
+
+    constexpr size_t SEG_CHUNK = 32768;
+    const size_t pair_count = total_vertices - 1;
+    const size_t num_seg_chunks = (pair_count + SEG_CHUNK - 1) / SEG_CHUNK;
+    struct SegmentChunk
+    {
+        std::vector<ToolpathSegment> segs;
+        bool first_subdivided{false};
+    };
+    std::vector<SegmentChunk> seg_chunks(num_seg_chunks);
+    std::atomic<bool> cancelled{false};
+
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, num_seg_chunks, 1),
+        [&](const tbb::blocked_range<size_t>& chunk_range) {
+            for (size_t c = chunk_range.begin(); c < chunk_range.end(); ++c) {
+                if (cancelled.load(std::memory_order_relaxed) ||
+                    (cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))) {
+                    cancelled.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                const size_t i_begin = c * SEG_CHUNK;
+                const size_t i_end = std::min(pair_count, i_begin + SEG_CHUNK);
+                SegmentChunk& sc = seg_chunks[c];
+                sc.segs.reserve(std::min<size_t>(SEG_CHUNK, i_end - i_begin));
+                for (size_t i = i_begin; i < i_end; ++i) {
+                    if ((i & 8191u) == 0u && cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed)) {
+                        cancelled.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    const auto& curr = vertices[i];
+                    const auto& next = vertices[i + 1];
+                    if (!curr.is_extrusion() || !next.is_extrusion() || next.width <= 0.0f || next.height <= 0.0f)
+                        continue;
+                    const size_t role_idx = size_t(next.role);
+                    if (role_idx >= raw_data.role_visible.size() || !raw_data.role_visible[role_idx])
+                        continue;
+                    const float z_shift = 0.5f * next.height;
+                    const Vec3f p0{curr.position[0], curr.position[1], curr.position[2] - z_shift};
+                    const Vec3f p1{next.position[0], next.position[1], next.position[2] - z_shift};
+                    const Vec3f delta = p1 - p0;
+                    const float curr_len_sq = delta.squaredNorm();
+                    if (curr_len_sq < 1e-8f)
+                        continue;
+                    const float curr_len = std::sqrt(curr_len_sq);
+                    const float seg_max_len = max_segment_length(delta);
+
+                    if (!sc.segs.empty() && curr_len < seg_max_len &&
+                        try_merge_collinear(sc.segs.back(), next, p0, p1, delta, curr_len, seg_max_len))
+                        continue;
+
+                    if (curr_len > seg_max_len) {
+                        if (sc.segs.empty())
+                            sc.first_subdivided = true;
+                        const int pieces = std::min(64, int(std::ceil(curr_len / seg_max_len)));
+                        const Vec3f step = delta * (1.0f / float(pieces));
+                        Vec3f sub_p0 = p0;
+                        for (int p = 0; p < pieces; ++p) {
+                            const Vec3f sub_p1 = (p + 1 == pieces) ? p1 : (p0 + step * float(p + 1));
+                            sc.segs.push_back(ToolpathSegment{sub_p0, sub_p1, next.width, next.height, i + 1, next.role, next.extruder_id});
+                            sub_p0 = sub_p1;
                         }
+                    } else {
+                        sc.segs.push_back(ToolpathSegment{p0, p1, next.width, next.height, i + 1, next.role, next.extruder_id});
                     }
                 }
             }
-        }
-        if (curr_len > seg_max_len) {
-            const int pieces = std::min(64, int(std::ceil(curr_len / seg_max_len)));
-            const Vec3f step = delta * (1.0f / float(pieces));
-            Vec3f sub_p0 = p0;
-            for (int p = 0; p < pieces; ++p) {
-                const Vec3f sub_p1 = (p + 1 == pieces) ? p1 : (p0 + step * float(p + 1));
-                segments.push_back(ToolpathSegment{sub_p0, sub_p1, next.width, next.height, i + 1, next.role, next.extruder_id});
-                sub_p0 = sub_p1;
+        });
+
+    if (cancelled.load(std::memory_order_relaxed) || (cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed)))
+        return {};
+
+    size_t total_segments = 0;
+    for (const SegmentChunk& sc : seg_chunks)
+        total_segments += sc.segs.size();
+    std::vector<ToolpathSegment> segments;
+    segments.reserve(total_segments);
+    for (SegmentChunk& sc : seg_chunks) {
+        if (sc.segs.empty())
+            continue;
+        size_t start_idx = 0;
+        if (!segments.empty() && !sc.first_subdivided) {
+            const ToolpathSegment& head = sc.segs.front();
+            const Vec3f delta = head.p1 - head.p0;
+            const float curr_len = delta.norm();
+            const float seg_max_len = max_segment_length(delta);
+            if (curr_len < seg_max_len &&
+                try_merge_collinear(segments.back(), vertices[head.vertex_id], head.p0, head.p1, delta, curr_len, seg_max_len)) {
+                start_idx = 1;
             }
-        } else {
-            segments.push_back(ToolpathSegment{p0, p1, next.width, next.height, i + 1, next.role, next.extruder_id});
         }
+        segments.insert(segments.end(), sc.segs.begin() + std::ptrdiff_t(start_idx), sc.segs.end());
+        std::vector<ToolpathSegment>().swap(sc.segs);
     }
 
     if (cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))
@@ -1151,8 +1217,8 @@ ExpandedPreview expand_raw_preview(const RawPreviewData& raw_data, const std::ve
                 const Vec4f def_lin = to_linear_albedo(0.75f, 0.77f, 0.80f, 1.0f);
                 float seg_opacity = 1.0f;
                 Vec3f seg_rgb{def_lin.x(), def_lin.y(), def_lin.z()};
-                if (seg.vertex_id != SIZE_MAX) {
-                    const auto& rgba = vertices[seg.vertex_id].rgba;
+                if (seg.vertex_id < colors.size()) {
+                    const auto& rgba = colors[seg.vertex_id];
                     const Vec4f lin = to_linear_albedo(float(rgba[0]) / 255.0f, float(rgba[1]) / 255.0f, float(rgba[2]) / 255.0f, float(rgba[3]) / 255.0f);
                     seg_rgb = {lin.x(), lin.y(), lin.z()};
                     seg_opacity = lin.w();
@@ -1175,17 +1241,61 @@ ExpandedPreview expand_raw_preview(const RawPreviewData& raw_data, const std::ve
             }
         });
 
-    const auto push_tri = [&](const Vec3f& pA, const Vec3f& pB, const Vec3f& pC, const Vec4f& albedo,
-                              size_t vertex_id, float tag_z, float height, uint8_t flags) {
-        PathTraceTriangle tri;
-        tri.a = pA; tri.b = pB; tri.c = pC;
-        tri.albedo = albedo;
-        out.preview_triangles.push_back(std::move(tri));
-        out.source_tri_vertex_id.push_back(vertex_id);
-        out.source_tri_tag_z.push_back(tag_z);
-        out.source_tri_height.push_back(height);
-        out.source_tri_role.push_back(0.35f);
-        out.source_tri_opacity.push_back(raw_overlay_opacity(flags));
+    struct TriBuf
+    {
+        std::vector<PathTraceTriangle> tris;
+        std::vector<size_t> vertex_id;
+        std::vector<float> tag_z;
+        std::vector<float> height;
+        std::vector<float> role;
+        std::vector<float> opacity;
+
+        void push(const Vec3f& pA, const Vec3f& pB, const Vec3f& pC, const Vec4f& albedo,
+                  size_t vid, float tz, float h, const libvgcode::PathVertex& v) {
+            PathTraceTriangle tri;
+            tri.a = pA; tri.b = pB; tri.c = pC;
+            tri.albedo = albedo;
+            tris.push_back(tri);
+            vertex_id.push_back(vid);
+            tag_z.push_back(tz);
+            height.push_back(h);
+            role.push_back(0.35f);
+            opacity.push_back(overlay_opacity(v));
+        }
+    };
+
+    auto append_tri_chunks = [&](std::vector<TriBuf>& chunks) {
+        size_t base_offset = out.preview_triangles.size();
+        std::vector<size_t> offsets(chunks.size(), 0);
+        size_t added = 0;
+        for (size_t c = 0; c < chunks.size(); ++c) {
+            offsets[c] = base_offset + added;
+            added += chunks[c].tris.size();
+        }
+        if (added == 0)
+            return;
+        const size_t new_total = base_offset + added;
+        out.preview_triangles.resize(new_total);
+        out.source_tri_vertex_id.resize(new_total);
+        out.source_tri_tag_z.resize(new_total);
+        out.source_tri_height.resize(new_total);
+        out.source_tri_role.resize(new_total);
+        out.source_tri_opacity.resize(new_total);
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, chunks.size(), 1),
+            [&](const tbb::blocked_range<size_t>& r) {
+                for (size_t c = r.begin(); c < r.end(); ++c) {
+                    const TriBuf& src = chunks[c];
+                    if (src.tris.empty())
+                        continue;
+                    const size_t dst = offsets[c];
+                    std::copy(src.tris.begin(), src.tris.end(), out.preview_triangles.begin() + std::ptrdiff_t(dst));
+                    std::copy(src.vertex_id.begin(), src.vertex_id.end(), out.source_tri_vertex_id.begin() + std::ptrdiff_t(dst));
+                    std::copy(src.tag_z.begin(), src.tag_z.end(), out.source_tri_tag_z.begin() + std::ptrdiff_t(dst));
+                    std::copy(src.height.begin(), src.height.end(), out.source_tri_height.begin() + std::ptrdiff_t(dst));
+                    std::copy(src.role.begin(), src.role.end(), out.source_tri_role.begin() + std::ptrdiff_t(dst));
+                    std::copy(src.opacity.begin(), src.opacity.end(), out.source_tri_opacity.begin() + std::ptrdiff_t(dst));
+                }
+            });
     };
 
     if (raw_data.any_marker) {
@@ -1197,76 +1307,109 @@ ExpandedPreview expand_raw_preview(const RawPreviewData& raw_data, const std::ve
             cos_tab[size_t(s)] = std::cos(ang);
             sin_tab[size_t(s)] = std::sin(ang);
         }
-        for (size_t i = 0; i < total_vertices; ++i) {
-            if ((i & 65535u) == 0u && cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))
-                return {};
-            const auto& v = vertices[i];
-            if ((v.flags & RAW_OPTION) == 0)
-                continue;
-            const size_t option = size_t(libvgcode::move_type_to_option(v.type));
-            if (option >= raw_data.marker_visible.size() || !raw_data.marker_visible[option])
-                continue;
-            const Vec4f& marker_color = raw_data.marker_albedo[option];
-            const float h = (v.height > 0.01f ? v.height : 0.20f);
-            const float w = (v.width > 0.01f ? v.width : 0.45f);
-            const float half_h = h * raw_data.marker_scale[option];
-            const float r = w * raw_data.marker_scale[option];
-            const Vec3f center{v.position.x(), v.position.y(), v.position.z() - 0.5f * h};
-            const Vec3f top = center + Vec3f(0.0f, 0.0f, half_h);
-            const Vec3f bot = center - Vec3f(0.0f, 0.0f, half_h);
-            for (int s = 0; s < sides; ++s) {
-                const Vec3f p0 = center + Vec3f(r * cos_tab[size_t(s)], r * sin_tab[size_t(s)], 0.0f);
-                const Vec3f p1 = center + Vec3f(r * cos_tab[size_t(s + 1)], r * sin_tab[size_t(s + 1)], 0.0f);
-                push_tri(top, p0, p1, marker_color, i, center.z(), h, v.flags);
-                push_tri(bot, p1, p0, marker_color, i, center.z(), h, v.flags);
-            }
-        }
+        const size_t num_m_chunks = (total_vertices + SEG_CHUNK - 1) / SEG_CHUNK;
+        std::vector<TriBuf> marker_chunks(num_m_chunks);
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, num_m_chunks, 1),
+            [&](const tbb::blocked_range<size_t>& chunk_range) {
+                for (size_t c = chunk_range.begin(); c < chunk_range.end(); ++c) {
+                    const size_t i_begin = c * SEG_CHUNK;
+                    const size_t i_end = std::min(total_vertices, i_begin + SEG_CHUNK);
+                    TriBuf& buf = marker_chunks[c];
+                    for (size_t i = i_begin; i < i_end; ++i) {
+                        if ((i & 8191u) == 0u && cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed)) {
+                            cancelled.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                        if (cancelled.load(std::memory_order_relaxed))
+                            return;
+                        const auto& v = vertices[i];
+                        if (!v.is_option())
+                            continue;
+                        const size_t option = size_t(libvgcode::move_type_to_option(v.type));
+                        if (option >= raw_data.marker_visible.size() || !raw_data.marker_visible[option])
+                            continue;
+                        const Vec4f& marker_color = raw_data.marker_albedo[option];
+                        const float h = (v.height > 0.01f ? v.height : 0.20f);
+                        const float w = (v.width > 0.01f ? v.width : 0.45f);
+                        const float half_h = h * raw_data.marker_scale[option];
+                        const float r = w * raw_data.marker_scale[option];
+                        const Vec3f center{v.position[0], v.position[1], v.position[2] - 0.5f * h};
+                        const Vec3f top = center + Vec3f(0.0f, 0.0f, half_h);
+                        const Vec3f bot = center - Vec3f(0.0f, 0.0f, half_h);
+                        for (int s = 0; s < sides; ++s) {
+                            const Vec3f p0 = center + Vec3f(r * cos_tab[size_t(s)], r * sin_tab[size_t(s)], 0.0f);
+                            const Vec3f p1 = center + Vec3f(r * cos_tab[size_t(s + 1)], r * sin_tab[size_t(s + 1)], 0.0f);
+                            buf.push(top, p0, p1, marker_color, i, center.z(), h, v);
+                            buf.push(bot, p1, p0, marker_color, i, center.z(), h, v);
+                        }
+                    }
+                }
+            });
+        if (cancelled.load(std::memory_order_relaxed) || (cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed)))
+            return {};
+        append_tri_chunks(marker_chunks);
     }
 
     if (raw_data.travels_visible || raw_data.wipes_visible) {
-        for (size_t i = 0; i + 1 < total_vertices; ++i) {
-            if ((i & 65535u) == 0u && cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed))
-                return {};
-            const auto& curr = vertices[i];
-            const auto& next = vertices[i + 1];
-            const bool next_is_travel = (next.flags & RAW_TRAVEL) != 0;
-            const bool next_is_wipe = (next.flags & RAW_WIPE) != 0;
-            if (curr.type != next.type || !((raw_data.travels_visible && next_is_travel) || (raw_data.wipes_visible && next_is_wipe)))
-                continue;
-            const Vec3f& p0 = curr.position;
-            const Vec3f& p1 = next.position;
-            const Vec3f delta = p1 - p0;
-            const float len = delta.norm();
-            if (len < 1e-5f)
-                continue;
-            const float half = 0.5f * (next_is_travel ? libvgcode::DEFAULT_TRAVELS_RADIUS_MM : libvgcode::DEFAULT_WIPES_RADIUS_MM);
-            const Vec3f dir = delta / len;
-            Vec3f right = dir.cross(Vec3f::UnitZ());
-            right = right.norm() > 1e-4f ? right.normalized() : Vec3f::UnitX();
-            const Vec3f wr = right * half;
-            const Vec3f wu = right.cross(dir) * half;
-            const auto& rgba = next.rgba;
-            const Vec4f albedo = to_linear_albedo(float(rgba[0]) / 255.0f, float(rgba[1]) / 255.0f, float(rgba[2]) / 255.0f, 1.0f);
-            const float tag_z = std::max(p0.z(), p1.z());
-            const auto add_quad = [&](const Vec3f& p00, const Vec3f& p10, const Vec3f& p11, const Vec3f& p01) {
-                push_tri(p00, p10, p11, albedo, i + 1, tag_z, 2.0f * half, next.flags);
-                push_tri(p00, p11, p01, albedo, i + 1, tag_z, 2.0f * half, next.flags);
-            };
+        std::vector<TriBuf> overlay_chunks(num_seg_chunks);
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, num_seg_chunks, 1),
+            [&](const tbb::blocked_range<size_t>& chunk_range) {
+                for (size_t c = chunk_range.begin(); c < chunk_range.end(); ++c) {
+                    const size_t i_begin = c * SEG_CHUNK;
+                    const size_t i_end = std::min(pair_count, i_begin + SEG_CHUNK);
+                    TriBuf& buf = overlay_chunks[c];
+                    for (size_t i = i_begin; i < i_end; ++i) {
+                        if ((i & 8191u) == 0u && cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed)) {
+                            cancelled.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                        if (cancelled.load(std::memory_order_relaxed))
+                            return;
+                        const auto& curr = vertices[i];
+                        const auto& next = vertices[i + 1];
+                        const bool next_is_travel = next.is_travel();
+                        const bool next_is_wipe = next.is_wipe();
+                        if (curr.type != next.type || !((raw_data.travels_visible && next_is_travel) || (raw_data.wipes_visible && next_is_wipe)))
+                            continue;
+                        const Vec3f p0{curr.position[0], curr.position[1], curr.position[2]};
+                        const Vec3f p1{next.position[0], next.position[1], next.position[2]};
+                        const Vec3f delta = p1 - p0;
+                        const float len = delta.norm();
+                        if (len < 1e-5f)
+                            continue;
+                        const float half = 0.5f * (next_is_travel ? libvgcode::DEFAULT_TRAVELS_RADIUS_MM : libvgcode::DEFAULT_WIPES_RADIUS_MM);
+                        const Vec3f dir = delta / len;
+                        Vec3f right = dir.cross(Vec3f::UnitZ());
+                        right = right.norm() > 1e-4f ? right.normalized() : Vec3f::UnitX();
+                        const Vec3f wr = right * half;
+                        const Vec3f wu = right.cross(dir) * half;
+                        const auto& rgba = colors[i + 1];
+                        const Vec4f albedo = to_linear_albedo(float(rgba[0]) / 255.0f, float(rgba[1]) / 255.0f, float(rgba[2]) / 255.0f, 1.0f);
+                        const float tag_z = std::max(p0.z(), p1.z());
+                        const auto add_quad = [&](const Vec3f& p00, const Vec3f& p10, const Vec3f& p11, const Vec3f& p01) {
+                            buf.push(p00, p10, p11, albedo, i + 1, tag_z, 2.0f * half, next);
+                            buf.push(p00, p11, p01, albedo, i + 1, tag_z, 2.0f * half, next);
+                        };
 
-            const Vec3f start = p0 - dir * half;
-            const Vec3f end = p1 + dir * half;
-            const int pieces = std::min(64, int(std::ceil((len + 2.0f * half) / max_segment_length(delta))));
-            for (int p = 0; p < pieces; ++p) {
-                const Vec3f a = start + (end - start) * (float(p) / float(pieces));
-                const Vec3f b = start + (end - start) * (float(p + 1) / float(pieces));
-                add_quad(a + wr, b + wr, b + wu, a + wu);
-                add_quad(a + wu, b + wu, b - wr, a - wr);
-                add_quad(a - wr, b - wr, b - wu, a - wu);
-                add_quad(a - wu, b - wu, b + wr, a + wr);
-            }
-            add_quad(start + wr, start + wu, start - wr, start - wu);
-            add_quad(end + wu, end + wr, end - wu, end - wr);
-        }
+                        const Vec3f start = p0 - dir * half;
+                        const Vec3f end = p1 + dir * half;
+                        const int pieces = std::min(64, int(std::ceil((len + 2.0f * half) / max_segment_length(delta))));
+                        for (int p = 0; p < pieces; ++p) {
+                            const Vec3f a = start + (end - start) * (float(p) / float(pieces));
+                            const Vec3f b = start + (end - start) * (float(p + 1) / float(pieces));
+                            add_quad(a + wr, b + wr, b + wu, a + wu);
+                            add_quad(a + wu, b + wu, b - wr, a - wr);
+                            add_quad(a - wr, b - wr, b - wu, a - wu);
+                            add_quad(a - wu, b - wu, b + wr, a + wr);
+                        }
+                        add_quad(start + wr, start + wu, start - wr, start - wu);
+                        add_quad(end + wu, end + wr, end - wu, end - wr);
+                    }
+                }
+            });
+        if (cancelled.load(std::memory_order_relaxed) || (cancel_token != nullptr && cancel_token->load(std::memory_order_relaxed)))
+            return {};
+        append_tri_chunks(overlay_chunks);
     }
     return out;
 }
@@ -1314,8 +1457,8 @@ PathTraceRenderer::SceneBuildResult PathTraceRenderer::build_scene_async(
 
     if (job.is_preview) {
         ExpandedPreview expanded = expand_raw_preview(job.raw_preview, job.extruder_sss_families, cancel_token.get());
-        job.raw_preview.vertices.clear();
-        job.raw_preview.vertices.shrink_to_fit();
+        job.raw_preview.vertices.reset();
+        job.raw_preview.colors.reset();
         if (cancel_token && cancel_token->load(std::memory_order_relaxed))
             return {};
         if (expanded.preview_beads.empty() && expanded.preview_triangles.empty())
@@ -1594,9 +1737,8 @@ void PathTraceRenderer::extract_preview_toolpaths(
     PartPlate* current_plate) const
 {
     if (m_canvas.m_gcode_viewer.has_data() && m_canvas.m_gcode_viewer.get_vertices_count() > 1) {
-        const size_t total_vertices = m_canvas.m_gcode_viewer.get_vertices_count();
-        // Capture a self-contained snapshot of vertex geometry and legend-resolved colors on the
-        // GUI thread in parallel, then run segment merging and primitive generation off-thread.
+        // Capture zero-copy immutable snapshots of vertex geometry and legend-resolved colors on
+        // the GUI thread in O(1), then run segment merging and primitive generation off-thread.
         job.raw_preview.merge_by_color = view_colored_per_move(m_canvas.m_gcode_viewer.get_view_type());
         job.raw_preview.travels_visible = m_canvas.m_gcode_viewer.is_option_visible(libvgcode::EOptionType::Travels);
         job.raw_preview.wipes_visible = m_canvas.m_gcode_viewer.is_option_visible(libvgcode::EOptionType::Wipes);
@@ -1608,42 +1750,11 @@ void PathTraceRenderer::extract_preview_toolpaths(
             job.raw_preview.marker_albedo[option] = to_linear_albedo(color.r(), color.g(), color.b(), 1.0f);
             job.raw_preview.marker_scale[option] = 1.0f - 0.06f * float(k);
         }
-
-        job.raw_preview.vertices.resize(total_vertices);
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, total_vertices, 8192),
-            [&](const tbb::blocked_range<size_t>& range) {
-                for (size_t i = range.begin(); i < range.end(); ++i) {
-                    const libvgcode::PathVertex& v = m_canvas.m_gcode_viewer.get_gcode_vertex_at(i);
-                    BvhJob::RawPreviewVertex& out = job.raw_preview.vertices[i];
-                    out.position = Vec3f{v.position[0], v.position[1], v.position[2]};
-                    out.width = v.width;
-                    out.height = v.height;
-                    out.role = v.role;
-                    out.type = v.type;
-                    out.extruder_id = v.extruder_id;
-                    const bool is_ext = v.is_extrusion();
-                    const bool is_trv = v.is_travel();
-                    const bool is_opt = v.is_option();
-                    const bool is_wipe = v.is_wipe();
-                    uint8_t flags = 0;
-                    if (is_ext)
-                        flags |= RAW_EXTR;
-                    if (is_trv)
-                        flags |= RAW_TRAVEL;
-                    if (is_opt)
-                        flags |= RAW_OPTION;
-                    if (is_wipe)
-                        flags |= RAW_WIPE;
-                    if (is_ext && m_canvas.m_gcode_viewer.is_extrusion_role_visible(v.role))
-                        flags |= RAW_ROLE_VIS;
-                    out.flags = flags;
-                    if (is_ext || is_trv || is_wipe) {
-                        const libvgcode::Color c = m_canvas.m_gcode_viewer.get_gcode_vertex_color(v);
-                        const uint8_t a = is_ext ? m_canvas.m_gcode_viewer.get_gcode_vertex_alpha(v) : 255;
-                        out.rgba = {c[0], c[1], c[2], a};
-                    }
-                }
-            });
+        for (size_t r = 0; r < libvgcode::GCODE_EXTRUSION_ROLES_COUNT; ++r) {
+            job.raw_preview.role_visible[r] = m_canvas.m_gcode_viewer.is_extrusion_role_visible(static_cast<libvgcode::EGCodeExtrusionRole>(r));
+        }
+        job.raw_preview.vertices = m_canvas.m_gcode_viewer.get_gcode_vertices_snapshot();
+        job.raw_preview.colors = m_canvas.m_gcode_viewer.get_gcode_colors_snapshot();
 
         if (plate_visible && current_plate != nullptr)
             job.plate_groups.push_back({0, plate_triangles_for_pathtrace(*current_plate)});

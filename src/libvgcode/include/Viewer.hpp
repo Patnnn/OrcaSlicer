@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -396,6 +397,11 @@ public:
     // Return the vertex at the given index
     //
     const PathVertex& get_vertex_at(size_t id) const;
+    //
+    // Return immutable snapshots of the loaded vertices and resolved vertex colors.
+    //
+    std::shared_ptr<const std::vector<PathVertex>> get_vertices_snapshot() const;
+    std::shared_ptr<const std::vector<ColorWithAlpha>> get_colors_snapshot();
     //
     // Return the total estimated time, in seconds, using the current time mode.
     //
