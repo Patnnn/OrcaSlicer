@@ -919,6 +919,7 @@ void PathTraceRenderer::forget_uploads()
     m_any_instance_slice_error = false;
     m_prev_tiles_per_frame = 0;
     m_history.valid = false;
+    m_just_resolved_in_step = false;
     reset_accumulation();
 }
 
@@ -1017,6 +1018,7 @@ void PathTraceRenderer::reset_accumulation()
     m_last_resolved_samples = 0;
     // The full resolution display image no longer shows this view.
     m_gpu_display_size = {0, 0};
+    m_just_resolved_in_step = false;
 }
 
 void PathTraceRenderer::render_fps_overlay(ImGuiWrapper& imgui) const
@@ -2724,8 +2726,42 @@ bool PathTraceRenderer::choose_progressive_scale(uint32_t full_width, uint32_t f
     return true;
 }
 
+bool PathTraceRenderer::can_step_without_present() const
+{
+    if (!is_enabled() || m_waiting_for_shaders || m_bvh_future.valid() || m_bvh_job_signature != 0)
+        return false;
+    if (m_is_interactive || m_gpu_samples == 0 || m_gpu_samples >= (m_max_samples + 1u))
+        return false;
+    if (m_gpu_display_image == 0)
+        return false;
+    const SharedImagePool* pool = find_shared_pool(m_shared_pool_key);
+    if (pool == nullptr || pool->owner != this)
+        return false;
+    return m_gpu_display_size[0] > 0 || (pool->interactive_display_image != 0 && m_gpu_interactive_size[0] > 0);
+}
+
+PathTraceRenderer::StepResult PathTraceRenderer::step_progressive(const Camera& source_camera, const Size& canvas_size)
+{
+    StepResult step = StepResult::NeedFullRender;
+    render_impl(source_camera, canvas_size, {}, true, step);
+    return step;
+}
+
 bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_size, const std::function<void()>& draw_under)
 {
+    StepResult step = StepResult::NeedFullRender;
+    return render_impl(source_camera, canvas_size, draw_under, false, step);
+}
+
+bool PathTraceRenderer::render_impl(const Camera& source_camera, const Size& canvas_size, const std::function<void()>& draw_under, bool step_only, StepResult& out_step)
+{
+    out_step = StepResult::NeedFullRender;
+    const bool was_just_resolved = m_just_resolved_in_step;
+    m_just_resolved_in_step = false;
+    if (step_only && (!is_enabled() || m_waiting_for_shaders || m_bvh_future.valid() || m_bvh_job_signature != 0 ||
+                      m_canvas.m_camera_movement || m_canvas.m_mouse.dragging || m_canvas.m_gizmos.is_dragging() ||
+                      m_gpu_samples == 0 || m_gpu_display_image == 0))
+        return false;
     size_t geom_signature = 0;
     const auto combine_geom = [&geom_signature](const auto& value) { boost::hash_combine(geom_signature, value); };
 
@@ -2895,6 +2931,8 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         transform_signature = 1;
 
     if (m_bvh_future.valid()) {
+        if (step_only)
+            return false;
         if (m_bvh_future.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
             SceneBuildResult result;
             try {
@@ -2952,6 +2990,8 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     }
 
     if (geom_signature != m_geom_signature) {
+        if (step_only)
+            return false;
         if (m_bvh_future.valid()) {
             if (m_bvh_cancel_token)
                 m_bvh_cancel_token->store(true);
@@ -2995,13 +3035,18 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     }
 
     if (m_volume_blas.empty()) {
+        if (step_only)
+            return false;
         // Nothing to trace. The geometry signature stays, it stands for this empty scene.
         release_gl_resources();
         return false;
     }
 
-    if ((!m_gpu_tri_vertex_id.empty() || !m_prepare_material_ext_id.empty()) && m_preview_color_signature != preview_color_signature)
+    if ((!m_gpu_tri_vertex_id.empty() || !m_prepare_material_ext_id.empty()) && m_preview_color_signature != preview_color_signature) {
+        if (step_only)
+            return false;
         update_scene_colors(extruder_colors, sss_families, preview_color_signature);
+    }
 
     size_t signature = transform_signature;
     const auto combine = [&signature](const auto& value) { boost::hash_combine(signature, value); };
@@ -3093,6 +3138,8 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
 
     const auto now_tp = std::chrono::steady_clock::now();
     if (signature != m_requested_signature) {
+        if (step_only)
+            return false;
         if (m_requested_signature != 0)
             m_last_change_time = now_tp;
         m_requested_signature = signature;
@@ -3107,6 +3154,8 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     const int64_t since_change_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - m_last_change_time).count();
     const bool recent_change = since_change_ms < INTERACTIVE_HYSTERESIS_MS;
     const bool interactive = m_canvas.m_camera_movement || m_canvas.m_mouse.dragging || m_canvas.m_gizmos.is_dragging() || recent_change;
+    if (step_only && (interactive || recent_change || m_gpu_samples == 0))
+        return false;
 
     m_max_samples = quality.cfg_max_samples;
     m_is_interactive = interactive;
@@ -3122,6 +3171,12 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     if (m_shared_pool_key == nullptr && m_canvas.m_context != nullptr)
         m_shared_pool_key = m_canvas.m_context;
     SharedImagePool* pool = register_renderer_in_pool(m_shared_pool_key, this);
+
+    if (step_only) {
+        if (pool == nullptr || pool->owner != this || compute_shader == nullptr || denoise_shader == nullptr ||
+            m_gpu_scene_signature != m_geom_signature || m_transform_signature != transform_signature || m_gpu_instances.empty())
+            return false;
+    }
 
     if (m_gpu_scene_signature != m_geom_signature && !upload_scene(geom_signature))
         return false;
@@ -3156,11 +3211,16 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
 
     // Only the two resolved display images stay per canvas; switching between tabs keeps them ready
     // to composite while sharing the heavier working buffers.
+    const uint32_t target_max_samples = interactive ? 1u : (quality.cfg_max_samples + 1u);
+    if (step_only) {
+        const bool has_display = m_gpu_display_size[0] > 0 || (pool->interactive_display_image != 0 && m_gpu_interactive_size[0] > 0);
+        if (m_gpu_display_image == 0 || m_gpu_image_size[0] != full_width || m_gpu_image_size[1] != full_height ||
+            !has_display || m_gpu_samples >= target_max_samples || ImGui::IsAnyItemActive())
+            return false;
+    }
     if ((m_gpu_display_image == 0 || m_gpu_image_size[0] != full_width || m_gpu_image_size[1] != full_height) &&
         !allocate_display_images(full_width, full_height, geom_signature))
         return false;
-
-    const uint32_t target_max_samples = interactive ? 1u : (quality.cfg_max_samples + 1u);
     if (pool == nullptr || pool->owner != this) {
         m_history.valid = false;
         m_gpu_interactive_size = {0, 0};
@@ -3189,14 +3249,18 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
     }
 
     // Sections of the frame profiler, so that the overlay splits the path tracing time.
-    m_canvas.m_frame_profiler.mark("pt setup");
+    if (!step_only)
+        m_canvas.m_frame_profiler.mark("pt setup");
+    const bool skip_resolved_step = !step_only && was_just_resolved && !interactive &&
+                                    m_gpu_samples > 0 && m_gpu_display_image != 0 && m_gpu_display_size[0] > 0;
     bool resolve_interactive = false;
     bool resolve_full = false;
+    bool traced_step = false;
     bool interactive_history = false;
     int interactive_resolve_set = 0;
     bool close_interactive_timer = false;
     int interactive_timer_idx = 0;
-    if (m_gpu_samples < target_max_samples) {
+    if (!skip_resolved_step && m_gpu_samples < target_max_samples) {
         if (!acquire_shared_images(full_width, full_height, max_interactive_width, max_interactive_height, geom_signature))
             return false;
         pool = find_shared_pool(m_shared_pool_key);
@@ -3458,6 +3522,7 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
                     std::array<int, 4>{int(m_tile_cursor), int(stride), int(total_tiles), int(tiles_x)});
                 glsafe(::glDispatchCompute(PT_TILE_SIZE / 8u, PT_TILE_SIZE / 4u, count));
                 m_tile_cursor += count;
+                traced_step = true;
             }
 
             m_gpu_timer_tiles[write_query_idx] = count * sample_count;
@@ -3509,23 +3574,41 @@ bool PathTraceRenderer::render(const Camera& source_camera, const Size& canvas_s
         }
     }
 
-    m_canvas.m_frame_profiler.mark("pt trace");
-    if (resolve_interactive) {
-        // Blended with its history, an interactive frame holds a few samples per pixel.
-        resolve_image(*denoise_shader, true, interactive_width, interactive_height, interactive_history ? 4u : 1u, interactive_resolve_set);
-        if (close_interactive_timer) {
-            glsafe(::glQueryCounter(m_gpu_timer_queries[2 * interactive_timer_idx + 1], GL_TIMESTAMP));
-            m_gpu_timer_query_in_flight[interactive_timer_idx] = true;
-            m_gpu_timer_query_idx = (interactive_timer_idx + 1) % GPU_TIMER_SLOTS;
+    if (!step_only)
+        m_canvas.m_frame_profiler.mark("pt trace");
+    if (!skip_resolved_step) {
+        if (resolve_interactive) {
+            // Blended with its history, an interactive frame holds a few samples per pixel.
+            resolve_image(*denoise_shader, true, interactive_width, interactive_height, interactive_history ? 4u : 1u, interactive_resolve_set);
+            if (close_interactive_timer) {
+                glsafe(::glQueryCounter(m_gpu_timer_queries[2 * interactive_timer_idx + 1], GL_TIMESTAMP));
+                m_gpu_timer_query_in_flight[interactive_timer_idx] = true;
+                m_gpu_timer_query_idx = (interactive_timer_idx + 1) % GPU_TIMER_SLOTS;
+            }
+        } else if (resolve_full) {
+            m_gpu_display_size = {progressive_extent(full_width, m_progressive_scale), progressive_extent(full_height, m_progressive_scale)};
+            resolve_image(*denoise_shader, false, m_gpu_display_size[0], m_gpu_display_size[1], m_gpu_samples - 1u, 0);
         }
-    } else if (resolve_full) {
-        m_gpu_display_size = {progressive_extent(full_width, m_progressive_scale), progressive_extent(full_height, m_progressive_scale)};
-        resolve_image(*denoise_shader, false, m_gpu_display_size[0], m_gpu_display_size[1], m_gpu_samples - 1u, 0);
     }
-    m_canvas.m_frame_profiler.mark("pt denoise");
+    if (!step_only)
+        m_canvas.m_frame_profiler.mark("pt denoise");
+
+    if (step_only) {
+        if (resolve_full) {
+            m_just_resolved_in_step = true;
+            out_step = StepResult::ResolvedNeedPresent;
+            return true;
+        }
+        if (traced_step)
+            glsafe(::glFlush());
+        if (m_gpu_samples < target_max_samples)
+            m_canvas.request_pathtrace_frame();
+        out_step = StepResult::AccumulatedNoResolve;
+        return true;
+    }
 
     if (m_gpu_samples < target_max_samples) {
-        m_canvas.schedule_extra_frame(1);
+        m_canvas.request_pathtrace_frame();
     } else if (recent_change) {
         m_canvas.schedule_extra_frame(int(std::clamp<int64_t>(INTERACTIVE_HYSTERESIS_MS - since_change_ms + 2, 10, 40)));
     }

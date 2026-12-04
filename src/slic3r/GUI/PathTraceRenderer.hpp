@@ -57,9 +57,18 @@ public:
     // Whether to path trace now: selected, and no open view that draws the objects through its own shaders.
     bool is_enabled() const;
 
+    enum class StepResult {
+        NeedFullRender,
+        AccumulatedNoResolve,
+        ResolvedNeedPresent
+    };
+
     // Draws the scene over the rasterized bed, false if the rasterizer has to draw it instead.
     // draw_under draws what the path traced scene covers, with the depth test on, after the bed is lit.
     bool render(const Camera& source_camera, const Size& canvas_size, const std::function<void()>& draw_under = {});
+    // Lightweight progressive step driven from idle without compositing or SwapBuffers on non-resolved steps.
+    bool can_step_without_present() const;
+    StepResult step_progressive(const Camera& source_camera, const Size& canvas_size);
     // Whether the image on screen is final, so that the scene cache may keep it.
     bool is_frame_final() const;
     void render_fps_overlay(ImGuiWrapper& imgui) const;
@@ -303,6 +312,9 @@ private:
     std::future<SceneBuildResult> m_bvh_future;
     std::shared_ptr<std::atomic<bool>> m_bvh_cancel_token;
     size_t m_bvh_job_signature{0};
+    bool m_just_resolved_in_step{false};
+
+    bool render_impl(const Camera& source_camera, const Size& canvas_size, const std::function<void()>& draw_under, bool step_only, StepResult& out_step);
 
     // Marks everything on the GPU as never uploaded.
     void forget_uploads();

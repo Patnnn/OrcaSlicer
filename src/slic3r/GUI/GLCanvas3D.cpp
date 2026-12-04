@@ -4922,7 +4922,31 @@ void GLCanvas3D::on_idle(wxIdleEvent& evt)
             schedule_extra_frame(static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(m_preview_interaction_until - now).count()) + 1);
     }
 
-    if (!m_dirty && !m_overlay_dirty)
+    if (m_pathtrace_frame_requested && !m_dirty && !m_overlay_dirty && !m_preview_settle_pending &&
+        !m_extra_frame_requested && !m_in_render && m_path_tracer != nullptr && m_path_tracer->can_step_without_present()) {
+        if (m_canvas != nullptr && m_enable_render && _is_shown_on_screen() && _set_current() && is_initialized()) {
+            m_pathtrace_frame_requested = false;
+            PathTraceRenderer::StepResult step_res = PathTraceRenderer::StepResult::NeedFullRender;
+            {
+                m_in_render = true;
+                ++s_frames_in_progress;
+                Slic3r::ScopeGuard in_render_guard([this]() { m_in_render = false; --s_frames_in_progress; });
+                const Size& cnv_size = get_canvas_size();
+                Camera& camera = wxGetApp().plater()->get_camera();
+                camera.set_viewport(0, 0, std::max(10u, (unsigned int)cnv_size.get_width()), std::max(10u, (unsigned int)cnv_size.get_height()));
+                step_res = m_path_tracer->step_progressive(camera, cnv_size);
+            }
+            if (step_res == PathTraceRenderer::StepResult::AccumulatedNoResolve) {
+                if (m_pathtrace_frame_requested)
+                    evt.RequestMore();
+                return;
+            }
+            // Resolved or invalidated state requires a full composite and present.
+            m_dirty = true;
+        }
+    }
+
+    if (!m_dirty && !m_overlay_dirty && !m_pathtrace_frame_requested)
         return;
 
 #if ENABLE_ENHANCED_IMGUI_SLIDER_FLOAT
@@ -4948,9 +4972,10 @@ void GLCanvas3D::on_idle(wxIdleEvent& evt)
     }
 
     // Read and cleared before the render; a request made during it is left for the next frame.
-    const bool scene_dirty = m_dirty;
+    const bool scene_dirty = m_dirty || m_pathtrace_frame_requested;
     m_dirty = false;
     m_overlay_dirty = false;
+    m_pathtrace_frame_requested = false;
     _refresh_if_shown_on_screen(scene_dirty);
 
     if (m_extra_frame_requested || mouse3d_controller_applied) {
@@ -4958,7 +4983,7 @@ void GLCanvas3D::on_idle(wxIdleEvent& evt)
         m_extra_frame_requested = false;
     }
 
-    if (m_dirty)
+    if (m_dirty || m_pathtrace_frame_requested)
         evt.RequestMore();
 #if ENABLE_ENHANCED_IMGUI_SLIDER_FLOAT
     else if (imgui_requires_extra_frame || wxGetApp().imgui()->requires_extra_frame()) {
@@ -5560,6 +5585,12 @@ void GLCanvas3D::schedule_extra_frame(int milliseconds)
             m_render_timer.StartOnce(milliseconds);
         }
     }
+}
+
+void GLCanvas3D::request_pathtrace_frame()
+{
+    m_pathtrace_frame_requested = true;
+    wxWakeUpIdle();
 }
 
 #ifndef NDEBUG
