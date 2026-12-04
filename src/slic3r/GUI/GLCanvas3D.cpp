@@ -4923,16 +4923,16 @@ void GLCanvas3D::on_idle(wxIdleEvent& evt)
     }
 
     if (m_pathtrace_frame_requested && !m_dirty && !m_overlay_dirty && !m_preview_settle_pending &&
-        !m_extra_frame_requested && !m_in_render && m_path_tracer != nullptr && m_path_tracer->can_step_without_present()) {
+        !m_extra_frame_requested && !m_in_render && !m_reload_delayed && m_path_tracer != nullptr && m_path_tracer->can_step_without_present()) {
         if (m_canvas != nullptr && m_enable_render && _is_shown_on_screen() && _set_current() && is_initialized()) {
             m_pathtrace_frame_requested = false;
             PathTraceRenderer::StepResult step_res = PathTraceRenderer::StepResult::NeedFullRender;
-            {
+            Camera& camera = wxGetApp().plater()->get_camera();
+            if (!camera.requires_zoom_to_bed) {
                 m_in_render = true;
                 ++s_frames_in_progress;
                 Slic3r::ScopeGuard in_render_guard([this]() { m_in_render = false; --s_frames_in_progress; });
                 const Size& cnv_size = get_canvas_size();
-                Camera& camera = wxGetApp().plater()->get_camera();
                 camera.set_viewport(0, 0, std::max(10u, (unsigned int)cnv_size.get_width()), std::max(10u, (unsigned int)cnv_size.get_height()));
                 step_res = m_path_tracer->step_progressive(camera, cnv_size);
             }

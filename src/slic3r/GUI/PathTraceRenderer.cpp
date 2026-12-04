@@ -3477,22 +3477,26 @@ bool PathTraceRenderer::render_impl(const Camera& source_camera, const Size& can
             }
 
             // Fast GPUs finish a full sample well under the frame budget; pack multiple samples into
-            // one dispatch so frame intervals do not cap convergence at 60 samples per second.
-            constexpr uint32_t MAX_SAMPLES_PER_FRAME = 8u;
+            // one dispatch so frame intervals do not cap convergence. Once steady, allow a slightly
+            // deeper batch to amortize host scheduling while keeping UI input responsive.
+            constexpr uint32_t MAX_SAMPLES_PER_FRAME = 16u;
             const uint32_t max_tile_samples = total_tiles * MAX_SAMPLES_PER_FRAME;
+            const float effective_budget_ms = (since_change_ms >= 300 && !ImGui::IsAnyItemActive())
+                ? (quality.tile_budget_ms * 1.25f)
+                : quality.tile_budget_ms;
 
             if (m_gpu_ms_per_tile > 0.0f) {
-                // Grow smoothly, rounding up so growth cannot stall at total_tiles - 1; cut back at once when over budget.
+                // Grow briskly, rounding up so growth cannot stall at total_tiles - 1; cut back at once when over budget.
                 const float ms_per_tile = std::max(0.001f, m_gpu_ms_per_tile);
-                uint32_t ideal_tiles = std::clamp(uint32_t(std::floor(quality.tile_budget_ms / ms_per_tile)), 1u, max_tile_samples);
+                uint32_t ideal_tiles = std::clamp(uint32_t(std::floor(effective_budget_ms / ms_per_tile)), 1u, max_tile_samples);
                 if (ideal_tiles > total_tiles) {
-                    // Leave a 20% headroom above 1 sample/frame for denoising and adaptive-sampling variance.
-                    const uint32_t multi_ideal = uint32_t(std::floor(0.8f * quality.tile_budget_ms / ms_per_tile));
+                    const float multi_budget_ms = std::max(effective_budget_ms - 1.0f, 0.85f * effective_budget_ms);
+                    const uint32_t multi_ideal = uint32_t(std::floor(multi_budget_ms / ms_per_tile));
                     ideal_tiles = std::clamp(multi_ideal, total_tiles, max_tile_samples);
                 }
                 m_tiles_per_frame = ideal_tiles <= m_tiles_per_frame
                     ? ideal_tiles
-                    : std::clamp(uint32_t(std::ceil(0.7f * float(m_tiles_per_frame) + 0.3f * float(ideal_tiles))), 1u, max_tile_samples);
+                    : std::clamp(uint32_t(std::ceil(0.4f * float(m_tiles_per_frame) + 0.6f * float(ideal_tiles))), 1u, max_tile_samples);
                 m_prev_tiles_per_frame = m_tiles_per_frame;
             }
 
