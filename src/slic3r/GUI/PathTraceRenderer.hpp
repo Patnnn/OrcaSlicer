@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <utility>
@@ -17,6 +18,7 @@
 #include "libslic3r/PathTracer.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/TriangleMesh.hpp"
+#include "libvgcode/include/PathVertex.hpp"
 #include "libvgcode/include/Types.hpp"
 
 namespace Slic3r {
@@ -216,6 +218,31 @@ private:
     // Starts at the lowest scale of the presets: nothing has been timed yet for the first dispatch, which
     // could otherwise stall a weak GPU.
     float    m_dynamic_orbit_scale{ 0.15f };
+    struct CachedPartBlas {
+        std::vector<PathTraceGpuNode> nodes;
+        std::vector<PathTraceGpuTriangle> triangles;
+        std::vector<PathTraceGpuNormals> normals;
+        std::weak_ptr<const TriangleMesh> mesh_guard;
+        size_t bytes{0};
+        uint64_t lru_tick{0};
+    };
+    struct PartBlasCacheKey {
+        const TriangleMesh* mesh{nullptr};
+        size_t vertex_count{0};
+        size_t index_count{0};
+        const void* vertices_data{nullptr};
+        bool smooth_normals{true};
+        bool operator<(const PartBlasCacheKey& other) const {
+            return std::tie(mesh, vertex_count, index_count, vertices_data, smooth_normals) <
+                   std::tie(other.mesh, other.vertex_count, other.index_count, other.vertices_data, other.smooth_normals);
+        }
+    };
+    static constexpr size_t PART_BLAS_CACHE_MAX_BYTES = 256u * 1024u * 1024u;
+    std::map<PartBlasCacheKey, std::shared_ptr<CachedPartBlas>> m_part_blas_cache;
+    size_t m_part_blas_cache_bytes{0};
+    uint64_t m_part_blas_lru_counter{0};
+    void prune_part_blas_cache();
+
     struct SceneBuildResult {
         size_t geom_signature{0};
         size_t color_signature{0};
@@ -227,6 +254,8 @@ private:
         bool has_translucent{false};
         std::vector<VolumeBlas> volume_blas;
         std::vector<size_t> gpu_tri_vertex_id;
+        std::vector<std::pair<PartBlasCacheKey, std::shared_ptr<CachedPartBlas>>> new_cached_blas;
+        size_t cached_parts_reused{0};
     };
     struct BvhJob {
         size_t geom_signature{0};
@@ -237,16 +266,6 @@ private:
         // Subsurface scattering family of each extruder's filament, read from the presets on the GUI thread.
         std::vector<int> extruder_sss_families;
         // Raw snapshots captured cheaply on the GUI thread and expanded asynchronously on the worker thread.
-        struct RawPreviewVertex {
-            Vec3f position{Vec3f::Zero()};
-            float width{0.0f};
-            float height{0.0f};
-            libvgcode::EGCodeExtrusionRole role{libvgcode::EGCodeExtrusionRole::None};
-            libvgcode::EMoveType type{libvgcode::EMoveType::Noop};
-            uint8_t extruder_id{0};
-            uint8_t flags{0}; // bit 0: extrusion, 1: travel, 2: option, 3: wipe, 4: role_visible
-            std::array<uint8_t, 4> rgba{0, 0, 0, 255};
-        };
         struct RawPreviewData {
             bool merge_by_color{false};
             bool any_marker{false};
@@ -255,17 +274,23 @@ private:
             std::array<bool, libvgcode::OPTION_TYPES_COUNT> marker_visible{};
             std::array<Vec4f, libvgcode::OPTION_TYPES_COUNT> marker_albedo{};
             std::array<float, libvgcode::OPTION_TYPES_COUNT> marker_scale{};
-            std::vector<RawPreviewVertex> vertices;
+            std::array<bool, libvgcode::GCODE_EXTRUSION_ROLES_COUNT> role_visible{};
+            std::shared_ptr<const std::vector<libvgcode::PathVertex>> vertices;
+            std::shared_ptr<const std::vector<libvgcode::ColorWithAlpha>> colors;
         };
         RawPreviewData raw_preview;
         struct RawMeshChunk {
             indexed_triangle_set its;
+            std::shared_ptr<const TriangleMesh> shared_mesh;
             Vec4f albedo{0.72f, 0.72f, 0.72f, 1.0f};
             uint32_t extruder_id{1};
         };
         struct RawVolumeGroup {
             std::pair<size_t, size_t> part_key{0, 0};
             std::vector<RawMeshChunk> chunks;
+            std::shared_ptr<const CachedPartBlas> cached_blas;
+            PartBlasCacheKey cache_key;
+            bool cache_eligible{false};
         };
         std::vector<RawVolumeGroup> raw_volume_groups;
         struct PlateTriangles {
@@ -289,7 +314,7 @@ private:
     bool give_up_on_scene(size_t geom_signature, const char* reason);
     QualitySettings quality_settings() const;
     void extract_preview_toolpaths(BvhJob& job, bool plate_visible, PartPlate* current_plate) const;
-    void extract_prepare_volumes(BvhJob& job, const std::vector<ColorRGBA>& extruder_colors, bool plate_visible, PartPlateList& plate_list) const;
+    void extract_prepare_volumes(BvhJob& job, const std::vector<ColorRGBA>& extruder_colors, bool plate_visible, PartPlateList& plate_list);
     void update_scene_colors(const std::vector<ColorRGBA>& extruder_colors, const std::vector<int>& sss_families, size_t preview_color_signature);
     bool upload_scene(size_t geom_signature);
     bool allocate_display_images(uint32_t full_width, uint32_t full_height, size_t geom_signature);
