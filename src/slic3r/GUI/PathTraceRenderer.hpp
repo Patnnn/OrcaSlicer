@@ -313,6 +313,11 @@ private:
     std::shared_ptr<std::atomic<bool>> m_bvh_cancel_token;
     size_t m_bvh_job_signature{0};
     bool m_just_resolved_in_step{false};
+    std::vector<int> m_cached_sss_families;
+    bool m_sss_families_cached{false};
+    size_t m_cached_preview_layers_sig{0};
+    std::vector<double> m_cached_preview_layer_zs;
+    bool m_cached_preview_layers_sorted{false};
 
     bool render_impl(const Camera& source_camera, const Size& canvas_size, const std::function<void()>& draw_under, bool step_only, StepResult& out_step);
 

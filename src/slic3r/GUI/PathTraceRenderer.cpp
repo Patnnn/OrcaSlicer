@@ -920,6 +920,8 @@ void PathTraceRenderer::forget_uploads()
     m_prev_tiles_per_frame = 0;
     m_history.valid = false;
     m_just_resolved_in_step = false;
+    m_sss_families_cached = false;
+    m_cached_preview_layers_sig = 0;
     reset_accumulation();
 }
 
@@ -1008,6 +1010,11 @@ void PathTraceRenderer::free_cpu_scene()
     m_scene_has_translucent = false;
     clear_and_shrink(m_volume_blas);
     clear_and_shrink(m_gpu_tri_vertex_id);
+    clear_and_shrink(m_cached_sss_families);
+    m_sss_families_cached = false;
+    clear_and_shrink(m_cached_preview_layer_zs);
+    m_cached_preview_layers_sig = 0;
+    m_cached_preview_layers_sorted = false;
     m_prev_tiles_per_frame = 0;
 }
 
@@ -2770,7 +2777,11 @@ bool PathTraceRenderer::render_impl(const Camera& source_camera, const Size& can
 
     const std::vector<ColorRGBA> extruder_colors =
         (wxGetApp().plater() != nullptr) ? wxGetApp().plater()->get_extruders_colors() : std::vector<ColorRGBA>{};
-    const std::vector<int> sss_families = build_extruder_sss_families();
+    if (!m_sss_families_cached || (!step_only && !m_canvas.m_camera_movement && !m_canvas.m_mouse.dragging)) {
+        m_cached_sss_families = build_extruder_sss_families();
+        m_sss_families_cached = true;
+    }
+    const std::vector<int>& sss_families = m_cached_sss_families;
 
     combine_geom(size_t(m_canvas.m_canvas_type));
     combine_geom(size_t(wxGetApp().app_config != nullptr && wxGetApp().app_config->get_bool(SETTING_OPENGL_PHONG_SMOOTH_NORMALS)));
@@ -2852,13 +2863,20 @@ bool PathTraceRenderer::render_impl(const Camera& source_camera, const Size& can
             // z hops rise above it.
             preview_move_min = int(min_v);
             preview_move_max = int(max_v);
-            const std::vector<double> layer_zs = m_canvas.m_gcode_viewer.get_layers_zs();
-            if (!layer_zs.empty() && std::is_sorted(layer_zs.begin(), layer_zs.end()) &&
+            const size_t layers_cache_sig = (geom_signature != 0) ? geom_signature : 1;
+            if (layers_cache_sig != m_cached_preview_layers_sig ||
+                m_cached_preview_layer_zs.size() != m_canvas.m_gcode_viewer.get_layers_count()) {
+                m_cached_preview_layer_zs = m_canvas.m_gcode_viewer.get_layers_zs();
+                m_cached_preview_layers_sorted = !m_cached_preview_layer_zs.empty() &&
+                                                 std::is_sorted(m_cached_preview_layer_zs.begin(), m_cached_preview_layer_zs.end());
+                m_cached_preview_layers_sig = layers_cache_sig;
+            }
+            if (!m_cached_preview_layer_zs.empty() && m_cached_preview_layers_sorted &&
                 !m_canvas.m_gcode_viewer.is_option_visible(libvgcode::EOptionType::Travels)) {
                 const auto& layers_range = m_canvas.m_gcode_viewer.get_layers_z_range();
-                const size_t max_idx = std::min<size_t>(std::max(layers_range[0], layers_range[1]), layer_zs.size() - 1);
-                if (max_idx + 1 < layer_zs.size())
-                    preview_z_max = float(0.5 * (layer_zs[max_idx] + layer_zs[max_idx + 1]));
+                const size_t max_idx = std::min<size_t>(std::max(layers_range[0], layers_range[1]), m_cached_preview_layer_zs.size() - 1);
+                if (max_idx + 1 < m_cached_preview_layer_zs.size())
+                    preview_z_max = float(0.5 * (m_cached_preview_layer_zs[max_idx] + m_cached_preview_layer_zs[max_idx + 1]));
             }
         }
     } else if (m_canvas.m_model != nullptr) {
