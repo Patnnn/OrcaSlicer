@@ -9,6 +9,7 @@
 #include <utility>
 #include "../include/Types.hpp"
 #include <cstddef>
+#include <memory>
 #include <vector>
 #include <cstdint>
 

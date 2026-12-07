@@ -18,6 +18,7 @@
 #include <cfloat>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <assert.h>
 #include <optional>
 #include <stdexcept>

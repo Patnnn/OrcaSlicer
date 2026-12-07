@@ -30,6 +30,7 @@
 #include <optional>
 #include <cstdint>
 #include <float.h>
+#include <memory>
 #include <set>
 #include "slic3r/GUI/MeshUtils.hpp"
 #include <string>

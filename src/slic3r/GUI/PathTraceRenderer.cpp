@@ -21,6 +21,7 @@
 #include <functional>
 #include <future>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -49,6 +50,7 @@
 #include "libslic3r/Tesselate.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libvgcode/include/Types.hpp"
+#include "libvgcode/include/Viewer.hpp"
 
 #include "3DScene.hpp"
 #include "Camera.hpp"
