@@ -1532,6 +1532,15 @@ vec3 bead_refract_normal(vec3 ng, vec3 v, vec2 bead_dim)
     vec3 m = normalize(vec3(ng.xy, ng.z * z_scale));
     return dot(m, v) > 0.05 ? m : ng;
 }
+
+// Physically attenuated volume fallback when a ray hits the fused-bead skip or step limit inside
+// dense curved perimeters/roofs, preventing black dropouts without unattenuated sky bleed.
+vec3 fused_volume_radiance(vec3 dir, vec3 albedo, float opacity, float wall)
+{
+    float straight = exp(-straight_extinction(opacity) * wall);
+    vec3 tint = exp(-dye_extinction(albedo) * wall);
+    return straight * tint * sky_radiance(dir) + (1.0 - straight) * (albedo * SKY_BASE);
+}
 #endif
 
 // Traces one camera path. radiance excludes the rasterized bed and background, coverage is how
@@ -1570,6 +1579,11 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
     // below zero when it is not known to have come through their front.
     vec3 wall_start = vec3(0.0);
     float wall_front = -1.0;
+#ifndef PT_OPAQUE_ONLY
+    int fuse_skips = 0;
+    vec3 last_bead_albedo = vec3(0.5);
+    float last_bead_opacity = 0.2;
+#endif
 
     int probe = PROBE_NONE;
     float probe_max = 0.0;
@@ -1749,9 +1763,18 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
         // behind the face: markers and opaque beads may lie further inside.
 #ifndef PT_OPAQUE_ONLY
         if (has_hit && hit.bead && hit.opacity < OPAQUE_OPACITY && bead_is_fused(hit.distance)) {
+            if (fuse_skips >= 32) {
+                vec3 f_albedo = read_shading_vec4(hit.tri_index).rgb;
+                float f_wall = wall_front >= 0.0 ? max(distance(r.origin, wall_start) - wall_front, 0.0) : 0.4;
+                contribute(throughput * fused_volume_radiance(r.direction, f_albedo, hit.opacity, f_wall), depth);
+                done = true;
+                continue;
+            }
             float fuse = max(g_bead_fuse, g_bead_entry_fuse);
             float skip_dist = (g_bead_entry_near <= hit.distance + fuse) ? max(hit.distance, g_bead_entry_near) : hit.distance;
             r.origin += r.direction * (skip_dist + BEAD_TIE);
+            ++fuse_skips;
+            --step;
             continue;
         }
 
@@ -1870,6 +1893,8 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
             // closed meshes represent thin hollow walls that transmit straight through.
             float wall = toolpath ? 0.5 * hit.chord : PREPARE_WALL / max(transmitted_cos(dot(ng, v)), 0.2);
             if (hit.bead) {
+                last_bead_albedo = albedo;
+                last_bead_opacity = opacity;
                 if (hit.front_face) {
                     wall_start = hit.position;
                     wall_front = wall;
@@ -2172,6 +2197,16 @@ void trace_path(Ray ray, out vec3 radiance, out float coverage, out vec3 bed_ter
         }
         r = next_ray;
         done = next_done;
+    }
+
+    if (!done) {
+#ifndef PT_OPAQUE_ONLY
+        if (wall_front >= 0.0) {
+            float f_wall = max(distance(r.origin, wall_start) - wall_front, 0.0);
+            contribute(throughput * fused_volume_radiance(r.direction, last_bead_albedo, last_bead_opacity, f_wall), depth);
+        } else
+#endif
+            contribute(throughput * sky_radiance(r.direction), depth);
     }
 
     radiance = g_radiance;
